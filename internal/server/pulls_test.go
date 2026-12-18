@@ -541,3 +541,35 @@ func TestDismissReview(t *testing.T) {
 		t.Fatal("no review_dismissed event in the timeline")
 	}
 }
+
+// Removing assignees and changing requested reviewers record events with
+// user names looked up inside the update's transaction. Through the pool
+// these lookups hung forever on SQLite (single connection).
+func TestUnassignAndReviewerChangesDontHang(t *testing.T) {
+	p := newPREnv(t)
+	p.commit("feat", "f.txt", "x\n", "feature")
+	p.mia.mustDo("POST", "/repos/game/pulls", map[string]any{"title": "Feature", "head": "feat", "base": "main", "assignees": []string{"mia"}}, 201)
+	p.mia.mustDo("PATCH", "/repos/game/pulls/1", map[string]any{"reviewers": []string{"tom"}}, 200)
+	p.mia.mustDo("PATCH", "/repos/game/pulls/1", map[string]any{"reviewers": []string{}}, 200)
+	p.mia.mustDo("PATCH", "/repos/game/pulls/1", map[string]any{"remove_assignees": []string{"mia"}}, 200)
+
+	p.tom.mustDo("POST", "/repos/game/issues", map[string]any{"title": "Bug", "assignees": []string{"mia"}}, 201)
+	p.mia.mustDo("PATCH", "/repos/game/issues/2", map[string]any{"remove_assignees": []string{"mia"}}, 200)
+
+	var items []apigen.TimelineItem
+	p.mia.mustDo("GET", "/repos/game/pulls/1/timeline", nil, 200).decode(t, &items)
+	seen := map[string]string{}
+	for _, it := range items {
+		if it.Event == nil {
+			continue
+		}
+		for _, k := range []string{"reviewer", "assignee"} {
+			if v, ok := it.Event.Data[k].(string); ok {
+				seen[string(it.Event.Type)] = v
+			}
+		}
+	}
+	if seen["review_requested"] != "tom" || seen["review_request_removed"] != "tom" || seen["unassigned"] != "mia" {
+		t.Fatalf("events: %v", seen)
+	}
+}

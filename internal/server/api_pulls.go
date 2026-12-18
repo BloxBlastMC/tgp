@@ -665,7 +665,7 @@ func (s *Server) setReviewers(ctx context.Context, tx bun.Tx, pc *pullCtx, user 
 		have[id] = true
 	}
 	wantSet := map[int64]bool{}
-	uc := s.users()
+	uc := s.usersIn(tx)
 	for _, id := range want {
 		wantSet[id] = true
 		if !have[id] {

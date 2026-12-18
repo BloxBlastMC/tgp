@@ -47,11 +47,19 @@ const (
 
 // userCache batches user lookups while building responses.
 type userCache struct {
-	s *Server
-	m map[int64]*model.User
+	s  *Server
+	db bun.IDB
+	m  map[int64]*model.User
 }
 
-func (s *Server) users() *userCache { return &userCache{s: s, m: map[int64]*model.User{}} }
+func (s *Server) users() *userCache { return s.usersIn(s.db) }
+
+// usersIn is users for code running in a transaction: lookups go through
+// db (the transaction). With SQLite's single connection, a lookup through
+// the pool would wait for the transaction forever.
+func (s *Server) usersIn(db bun.IDB) *userCache {
+	return &userCache{s: s, db: db, m: map[int64]*model.User{}}
+}
 
 func (c *userCache) load(ctx context.Context, ids ...int64) error {
 	var missing []int64
@@ -65,7 +73,7 @@ func (c *userCache) load(ctx context.Context, ids ...int64) error {
 		return nil
 	}
 	var us []model.User
-	if err := c.s.db.NewSelect().Model(&us).Where("id IN (?)", bun.List(missing)).Scan(ctx); err != nil {
+	if err := c.db.NewSelect().Model(&us).Where("id IN (?)", bun.List(missing)).Scan(ctx); err != nil {
 		return err
 	}
 	for i := range us {
