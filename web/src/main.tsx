@@ -4,6 +4,7 @@ import { MutationCache, QueryCache, QueryClient, QueryClientProvider } from '@ta
 import { RouterProvider } from '@tanstack/react-router'
 import { ApiRequestError } from './api/client'
 import { ConfirmProvider, ToastProvider } from './components/ui'
+import { clearAccountData } from './lib/session'
 import { makeRouter } from './routes/router'
 import '@fontsource-variable/inter'
 import '@fontsource-variable/jetbrains-mono'
@@ -16,6 +17,9 @@ function onApiError(err: unknown) {
   const path = window.location.pathname
   if (err.status === 401 && err.code === 'unauthenticated' && !['/login', '/setup'].includes(path)) {
     queryClient.setQueryData(['session'], null)
+    // Drop the expired account's cached data so whoever signs in next
+    // (possibly someone else on this tab) never sees it.
+    clearAccountData(queryClient)
     void router.navigate({ to: '/login', search: { next: path } })
   } else if (err.code === 'password_change_required' && path !== '/change-password') {
     void router.navigate({ to: '/change-password' })
