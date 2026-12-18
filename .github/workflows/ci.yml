@@ -51,6 +51,11 @@ jobs:
           # The service above, unless this repo secret names another
           # disposable Postgres database.
           TGP_TEST_POSTGRES_DSN: ${{ secrets.TGP_TEST_POSTGRES_DSN || 'postgres://postgres:postgres@localhost:5432/tgp_test?sslmode=disable' }}
+      - name: Test the server on Postgres
+        run: go test -race ./internal/server/
+        env:
+          TGP_TEST_SERVER_DB: postgres
+          TGP_TEST_POSTGRES_DSN: ${{ secrets.TGP_TEST_POSTGRES_DSN || 'postgres://postgres:postgres@localhost:5432/tgp_test?sslmode=disable' }}
 
   web:
     if: github.server_url == 'https://github.com'

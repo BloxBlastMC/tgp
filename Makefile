@@ -10,7 +10,7 @@ export CGO_ENABLED ?= 0
 
 BINARIES := tgp-server tgp tgp-runner
 
-.PHONY: all build web web-deps generate check-generate test test-go test-web e2e lint fmt run clean
+.PHONY: all build web web-deps generate check-generate test test-go test-postgres test-web e2e lint fmt run clean
 
 all: web build
 
@@ -40,6 +40,14 @@ test: test-go test-web
 
 test-go:
 	CGO_ENABLED=1 go test -race ./...
+
+# The database-specific tests and the server suite against PostgreSQL. Set
+# TGP_TEST_POSTGRES_DSN to a disposable database (each server test uses a
+# schema of its own and drops it).
+test-postgres:
+	@test -n "$$TGP_TEST_POSTGRES_DSN" || { echo "set TGP_TEST_POSTGRES_DSN to a disposable Postgres database"; exit 1; }
+	CGO_ENABLED=1 go test -race ./internal/db/ ./internal/backup/
+	TGP_TEST_SERVER_DB=postgres CGO_ENABLED=1 go test -race ./internal/server/
 
 test-web:
 	cd web && pnpm test

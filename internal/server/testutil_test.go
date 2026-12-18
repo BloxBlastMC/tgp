@@ -3,6 +3,8 @@ package server
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"io"
 	"log/slog"
@@ -12,6 +14,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"testing/fstest"
 
@@ -39,11 +42,51 @@ type testEnv struct {
 	token string // setup token
 }
 
+// testPostgres returns a database config for a fresh schema of its own in
+// the PostgreSQL database TGP_TEST_POSTGRES_DSN names, dropped when the
+// test ends, when TGP_TEST_SERVER_DB=postgres; otherwise nil (SQLite).
+func testPostgres(t *testing.T) *config.DatabaseConfig {
+	t.Helper()
+	dsn := os.Getenv("TGP_TEST_POSTGRES_DSN")
+	if os.Getenv("TGP_TEST_SERVER_DB") != "postgres" {
+		return nil
+	}
+	if dsn == "" {
+		t.Fatal("TGP_TEST_SERVER_DB=postgres needs TGP_TEST_POSTGRES_DSN")
+	}
+	ctx := context.Background()
+	admin, err := db.Open(ctx, config.DatabaseConfig{Driver: "postgres", DSN: dsn, MaxOpenConns: 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := make([]byte, 8)
+	_, _ = rand.Read(b)
+	schema := "test_" + hex.EncodeToString(b)
+	if _, err := admin.ExecContext(ctx, "CREATE SCHEMA "+schema); err != nil {
+		admin.Close()
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { // after the server's own connections closed
+		if _, err := admin.ExecContext(context.Background(), "DROP SCHEMA "+schema+" CASCADE"); err != nil {
+			t.Errorf("drop test schema: %v", err)
+		}
+		admin.Close()
+	})
+	sep := "?"
+	if strings.Contains(dsn, "?") {
+		sep = "&"
+	}
+	return &config.DatabaseConfig{Driver: "postgres", DSN: dsn + sep + "search_path=" + schema, MaxOpenConns: 10}
+}
+
 func newEnv(t *testing.T) *testEnv {
 	t.Helper()
 	cfg := config.Default()
 	cfg.DataDir = t.TempDir()
 	cfg.Database.DSN = filepath.Join(cfg.DataDir, "tgp.db")
+	if pg := testPostgres(t); pg != nil {
+		cfg.Database = *pg
+	}
 	blockPrivate := false // webhook receivers in tests listen on loopback
 	cfg.Webhooks.BlockPrivateNetworks = &blockPrivate
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
