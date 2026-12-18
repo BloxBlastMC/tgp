@@ -338,3 +338,28 @@ func TestHookEndpointRequiresSecret(t *testing.T) {
 		t.Fatalf("hook without secret: %d", res.StatusCode)
 	}
 }
+
+// Creating a repository whose directory already exists on disk (an orphan
+// from a failed delete, a restore...) must refuse without touching it.
+func TestCreateRepoKeepsExistingStorage(t *testing.T) {
+	e := newEnv(t)
+	admin, _ := e.setup()
+	dir := filepath.Join(e.srv.cfg.Repos.Root, "orphan.git")
+	if err := os.MkdirAll(dir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	keep := filepath.Join(dir, "HEAD")
+	if err := os.WriteFile(keep, []byte("ref: refs/heads/main\n"), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	if r := admin.do("POST", "/repos", map[string]any{"name": "Orphan"}); r.status != 409 {
+		t.Fatalf("create over existing storage: %d %s", r.status, r.body)
+	}
+	if _, err := os.Stat(keep); err != nil {
+		t.Fatalf("existing repository storage was removed: %v", err)
+	}
+	// The name is free again for a create once the directory is gone.
+	if r := admin.do("GET", "/repos/Orphan", nil); r.status != 404 {
+		t.Fatalf("record left behind: %d", r.status)
+	}
+}
