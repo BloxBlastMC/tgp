@@ -354,7 +354,18 @@ func (s *Server) reviewerIDs(ctx context.Context, db bun.IDB, repo *model.Repo, 
 	return ids, nil
 }
 
-func (s *Server) existingOpenPull(ctx context.Context, db bun.IDB, repoID int64, head, base string, except int64) (int64, error) {
+// existingOpenPull is the number of an open pull request from head into
+// base other than except, or 0. Call it in the transaction that opens one:
+// on Postgres it locks the repository row until the transaction ends, so
+// two transactions can't both see none and both open one. (SQLite runs one
+// transaction at a time anyway.)
+func (s *Server) existingOpenPull(ctx context.Context, tx bun.Tx, repoID int64, head, base string, except int64) (int64, error) {
+	if s.db.IsPostgres() {
+		if _, err := tx.ExecContext(ctx, "SELECT id FROM repos WHERE id = ? FOR UPDATE", repoID); err != nil {
+			return 0, err
+		}
+	}
+	db := tx
 	var n int64
 	err := db.NewSelect().TableExpr("pull_requests AS pr").ColumnExpr("i.number").Join("JOIN issues AS i ON i.id = pr.issue_id").
 		Where("pr.repo_id = ? AND pr.head_branch = ? AND pr.base_branch = ? AND i.state = ? AND i.id <> ?", repoID, head, base, model.StateOpen, except).
