@@ -398,6 +398,9 @@ func (a *api) DeleteRelease(ctx context.Context, req apigen.DeleteReleaseRequest
 		return nil, err
 	}
 	rel, repo := rc.rel, rc.repo
+	if repo.Archived {
+		return nil, apierr.Forbidden("%s is archived", repo.Name)
+	}
 	gone, gerr := s.toAPIRelease(ctx, repo, rel)
 	var assets []*model.ReleaseAsset
 	if err := s.db.NewSelect().Model(&assets).Where("release_id = ?", rel.ID).Scan(ctx); err != nil {
@@ -413,9 +416,6 @@ func (a *api) DeleteRelease(ctx context.Context, req apigen.DeleteReleaseRequest
 	}
 	tagDeleted := false
 	if deref(req.Params.DeleteTag) {
-		if repo.Archived {
-			return nil, apierr.Forbidden("%s is archived; the release was deleted but the tag was kept", repo.Name)
-		}
 		g := s.repos.Open(repo)
 		if sha, err := g.RefCommit(ctx, tagPrefix+rel.Tag); err == nil && sha != "" {
 			if err := g.DeleteRef(ctx, tagPrefix+rel.Tag, ""); err != nil {
@@ -554,6 +554,9 @@ func (a *api) DeleteReleaseAsset(ctx context.Context, req apigen.DeleteReleaseAs
 	rc, err := s.releaseByID(ctx, req.Repo, req.Id, authz.Write)
 	if err != nil {
 		return nil, err
+	}
+	if rc.repo.Archived {
+		return nil, apierr.Forbidden("%s is archived", rc.repo.Name)
 	}
 	as, err := s.loadAsset(ctx, rc, req.AssetId)
 	if err != nil {

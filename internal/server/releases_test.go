@@ -189,3 +189,22 @@ func TestReleases(t *testing.T) {
 		t.Fatalf("tag deleted without delete_tag: %s", tags)
 	}
 }
+
+// Archived repositories are read-only: releases and assets can't be deleted.
+func TestReleaseDeletesRefusedWhenArchived(t *testing.T) {
+	p := newPREnv(t)
+	var rel apigen.Release
+	p.mia.mustDo("POST", "/repos/game/releases", map[string]any{"tag": "v1.0", "draft": true}, 201).decode(t, &rel)
+	var asset apigen.ReleaseAsset
+	p.mia.mustDo("POST", fmt.Sprintf("/repos/game/releases/%d/assets?name=game.zip", rel.Id), []byte("zipdata"), 201).decode(t, &asset)
+
+	p.admin.mustDo("PATCH", "/repos/game", map[string]any{"archived": true}, 200)
+	p.mia.mustDo("DELETE", fmt.Sprintf("/repos/game/releases/%d/assets/%d", rel.Id, asset.Id), nil, 403)
+	p.mia.mustDo("DELETE", fmt.Sprintf("/repos/game/releases/%d", rel.Id), nil, 403)
+	p.admin.mustDo("DELETE", fmt.Sprintf("/repos/game/releases/%d", rel.Id), nil, 403)
+	p.mia.mustDo("GET", fmt.Sprintf("/repos/game/releases/%d/assets/%d", rel.Id, asset.Id), nil, 200)
+
+	p.admin.mustDo("PATCH", "/repos/game", map[string]any{"archived": false}, 200)
+	p.mia.mustDo("DELETE", fmt.Sprintf("/repos/game/releases/%d/assets/%d", rel.Id, asset.Id), nil, 204)
+	p.mia.mustDo("DELETE", fmt.Sprintf("/repos/game/releases/%d", rel.Id), nil, 204)
+}
