@@ -1094,4 +1094,12 @@ func TestRegistryManifestLockQueries(t *testing.T) {
 	if q := regChildManifestsQuery(pg, false, &dest, 1, []string{"sha256:a"}).String(); strings.Contains(q, " FOR ") {
 		t.Fatalf("child query without locks: %s", q)
 	}
+	// GC locks unused links in the order pushes lock links in.
+	if q := regLockUnusedLinksQuery(pg, time.Now()).String(); !strings.HasSuffix(q, `ORDER BY "rib"."image_id", "rib"."digest" FOR UPDATE OF rib`) ||
+		!strings.Contains(q, "NOT EXISTS") {
+		t.Fatalf("unused link lock query: %s", q)
+	}
+	if q := regLockLinksQuery(pg, []int64{1}).String(); !strings.HasSuffix(q, `ORDER BY "rib"."image_id", "rib"."digest" FOR UPDATE OF rib`) {
+		t.Fatalf("push link lock query: %s", q)
+	}
 }

@@ -236,10 +236,26 @@ func (s *Server) registryGC(ctx context.Context) error {
 	// 4. Blob links no manifest of the image uses (abandoned pushes,
 	// deleted manifests), a day after they were last pushed, used by a
 	// manifest push or freed by a manifest delete.
-	if _, err := s.db.NewDelete().Model((*model.RegistryImageBlob)(nil)).
-		Where("created_at < ?", now.Add(-24*time.Hour)).
-		Where(`NOT EXISTS (SELECT 1 FROM registry_manifest_refs r JOIN registry_manifests m ON m.id = r.manifest_id
-			WHERE m.image_id = rib.image_id AND r.digest = rib.digest)`).Exec(ctx); err != nil {
+	//
+	// On PostgreSQL the candidates are locked first, in the (image, digest)
+	// order manifest pushes lock links in (regTouchLinks), so the two can't
+	// deadlock; the delete then re-checks with a fresh snapshot. A link a
+	// push used meanwhile has a new created_at and is kept.
+	err = s.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+		cutoff := now.Add(-24 * time.Hour)
+		if s.db.IsPostgres() {
+			var ids []int64
+			if err := regLockUnusedLinksQuery(tx, cutoff).Scan(ctx, &ids); err != nil {
+				return err
+			}
+			if len(ids) == 0 {
+				return nil
+			}
+		}
+		_, err := tx.NewDelete().Model((*model.RegistryImageBlob)(nil)).ApplyQueryBuilder(regUnusedLinks(cutoff)).Exec(ctx)
+		return err
+	})
+	if err != nil {
 		return fmt.Errorf("blob links: %w", err)
 	}
 	// 5. Blobs nothing links or references, after an hour.
@@ -286,3 +302,20 @@ func (s *Server) registryGC(ctx context.Context) error {
 
 // RunRegistryGC runs one garbage collection pass (tests).
 func (s *Server) RunRegistryGC(ctx context.Context) error { return s.registryGC(ctx) }
+
+// regUnusedLinks matches blob links (rib) no manifest of their image uses,
+// last touched before cutoff.
+func regUnusedLinks(cutoff time.Time) func(bun.QueryBuilder) bun.QueryBuilder {
+	return func(q bun.QueryBuilder) bun.QueryBuilder {
+		return q.Where("rib.created_at < ?", cutoff).
+			Where(`NOT EXISTS (SELECT 1 FROM registry_manifest_refs r JOIN registry_manifests m ON m.id = r.manifest_id
+			WHERE m.image_id = rib.image_id AND r.digest = rib.digest)`)
+	}
+}
+
+// regLockUnusedLinksQuery locks (PostgreSQL) the unused blob links in the
+// (image, digest) order manifest pushes lock links in.
+func regLockUnusedLinksQuery(tx bun.IDB, cutoff time.Time) *bun.SelectQuery {
+	return tx.NewSelect().Model((*model.RegistryImageBlob)(nil)).ColumnExpr("rib.image_id").
+		ApplyQueryBuilder(regUnusedLinks(cutoff)).Order("rib.image_id", "rib.digest").For("UPDATE OF rib")
+}
