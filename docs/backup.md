@@ -39,7 +39,9 @@ Run it as the server's user (`sudo -u tgp`), on the server host, **while
 the server keeps running**:
 - The database is read from a consistent snapshot. On SQLite this is a
   copy made with `VACUUM INTO`, in the database's directory; on PostgreSQL
-  a repeatable-read transaction. The server doesn't stall while it runs.
+  a repeatable-read transaction, closed as soon as the tables are dumped so
+  it doesn't hold back vacuum while repositories and blobs are copied. The
+  server doesn't stall while it runs.
 - Repositories are copied refs first and objects last. A push that lands
   during the copy is either fully in the backup or not at all.
 - The archive is written to a temporary file and renamed when complete,
@@ -47,8 +49,14 @@ the server keeps running**:
 
 The only gap: something created after the database snapshot, such as a
 repository or an uploaded asset, may be missing from the backup. Something
-deleted during the backup may leave a database row without its file. For a
-backup that is exact to the second, stop the server first.
+deleted during the backup may leave a database row without its file: blob
+storage is copied after the database, while retention and registry garbage
+collection keep running. Those are nearly always files that were being
+cleaned up anyway (expired artifacts, caches and logs, registry blobs no
+image uses), and the restored server removes their rows again on its first
+cleanup pass. A file a user deleted during the backup (a release asset, say)
+can't be downloaded after restoring; delete it again. For a backup that
+is exact to the second, stop the server first.
 
 ### Scheduled backups
 
@@ -98,6 +106,9 @@ It refuses to overwrite anything.
    their old passwords and tokens.
 
 The restore:
+- checks the target is empty before touching it: a database with users or
+  repositories, or with migrations newer than the backup, is refused
+  without being migrated;
 - brings the database to the backup's schema, loads every table, checks
   references, then applies migrations newer than the backup. Restoring an
   older backup into a newer tgp therefore works; restoring a newer backup

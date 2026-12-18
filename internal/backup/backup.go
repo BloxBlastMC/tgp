@@ -92,9 +92,19 @@ var skipTables = map[string]bool{"bun_migrations": true, "bun_migration_locks": 
 
 // Create writes a backup to w.
 func Create(ctx context.Context, w io.Writer, o Options) (*Manifest, *Stats, error) {
-	src, cleanup, err := snapshot(ctx, o)
+	src, release, err := snapshot(ctx, o)
 	if err != nil {
 		return nil, nil, err
+	}
+	// The snapshot is released as soon as the database is dumped: a
+	// PostgreSQL transaction held open through the repository and blob
+	// copies (hours, for big installations) would hold back vacuum.
+	released := false
+	cleanup := func() {
+		if !released {
+			released = true
+			release()
+		}
 	}
 	defer cleanup()
 
@@ -134,6 +144,11 @@ func Create(ctx context.Context, w io.Writer, o Options) (*Manifest, *Stats, err
 		stats.Tables++
 		stats.Rows += n
 	}
+	var repoNames []string
+	if err := src.q.NewRaw(`SELECT lower_name FROM repos ORDER BY lower_name`).Scan(ctx, &repoNames); err != nil {
+		return nil, nil, fmt.Errorf("list repositories: %w", err)
+	}
+	cleanup()
 	o.Log.Info("database dumped", "tables", stats.Tables, "rows", stats.Rows)
 
 	if m.MasterKey {
@@ -147,10 +162,6 @@ func Create(ctx context.Context, w io.Writer, o Options) (*Manifest, *Stats, err
 		stats.MasterKey = true
 	}
 
-	var repoNames []string
-	if err := src.q.NewRaw(`SELECT lower_name FROM repos ORDER BY lower_name`).Scan(ctx, &repoNames); err != nil {
-		return nil, nil, fmt.Errorf("list repositories: %w", err)
-	}
 	for _, name := range repoNames {
 		n, err := addRepo(tw, filepath.Join(o.Config.Repos.Root, name+".git"), "repos/"+name+".git")
 		if errors.Is(err, fs.ErrNotExist) {
@@ -165,6 +176,13 @@ func Create(ctx context.Context, w io.Writer, o Options) (*Manifest, *Stats, err
 	}
 	o.Log.Info("repositories archived", "repos", stats.Repos, "bytes", stats.RepoBytes)
 
+	// Blobs are copied after the database dump, from the live storage.
+	// Blobs created meanwhile are extra; blobs deleted meanwhile are
+	// missing from the archive although the dump may still have their rows.
+	// Those are almost always ones being cleaned up (expired artifacts,
+	// caches and logs, unreferenced registry blobs), which the restored
+	// server deletes again on its first pass; deleting a missing blob is
+	// not an error. See docs/backup.md.
 	if m.Storage {
 		if err := addStorage(tw, localStoragePath(o.Config), o.NoCaches, stats); err != nil {
 			return nil, nil, fmt.Errorf("storage: %w", err)

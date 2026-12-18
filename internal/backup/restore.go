@@ -149,8 +149,9 @@ func Restore(ctx context.Context, r io.Reader, o RestoreOptions) (*Manifest, *St
 	return m, stats, nil
 }
 
-// prepareTarget brings the target database to the backup's schema and
-// checks nothing would be overwritten.
+// prepareTarget checks nothing would be overwritten and brings the target
+// database to the backup's schema. The checks come first so a database in
+// use is refused before any migration touches it.
 func prepareTarget(ctx context.Context, o RestoreOptions, m *Manifest) error {
 	var applied []string
 	err := o.DB.NewRaw("SELECT name FROM bun_migrations").Scan(ctx, &applied)
@@ -161,10 +162,14 @@ func prepareTarget(ctx context.Context, o RestoreOptions, m *Manifest) error {
 			}
 		}
 	}
-	if err := db.MigrateTo(ctx, o.DB, o.Log, m.Migrations); err != nil {
+	existing, err := listTables(ctx, o.DB.DB, o.DB.Driver)
+	if err != nil {
 		return err
 	}
 	for _, t := range []string{"users", "repos"} {
+		if !slices.Contains(existing, t) {
+			continue
+		}
 		var n int
 		if err := o.DB.NewRaw("SELECT COUNT(*) FROM "+quoteIdent(t)).Scan(ctx, &n); err != nil {
 			return err
@@ -182,7 +187,7 @@ func prepareTarget(ctx context.Context, o RestoreOptions, m *Manifest) error {
 			return fmt.Errorf("%w: %s already holds repositories (%s)", ErrNotEmpty, o.Config.Repos.Root, e.Name())
 		}
 	}
-	return nil
+	return db.MigrateTo(ctx, o.DB, o.Log, m.Migrations)
 }
 
 // loader loads tables inside one transaction. On SQLite, foreign key
