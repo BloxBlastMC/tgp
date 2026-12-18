@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"git.taile67276.ts.net/BloxBlast/tgp/internal/api/apigen"
 	"git.taile67276.ts.net/BloxBlast/tgp/internal/ci/runnerapi"
 	"git.taile67276.ts.net/BloxBlast/tgp/internal/runner"
 )
@@ -155,6 +156,13 @@ func TestCICommands(t *testing.T) {
 	if r := e.run("", "pr", "checks"); r.code != ExitError || !strings.Contains(r.stdout, "failure") {
 		t.Fatalf("failing checks: %d %s %s", r.code, r.stdout, r.stderr)
 	}
+	// --required keeps only the required checks (none here); the counts,
+	// state and exit code follow them, not the failed checks filtered out.
+	var sum map[string]any
+	e.jsonOK(&sum, "pr", "checks", "--required")
+	if sum["state"] != "none" || sum["total"] != float64(0) || sum["failed"] != float64(0) {
+		t.Fatalf("required checks: %v", sum)
+	}
 
 	// Admin CI settings and runner management.
 	var cs map[string]any
@@ -177,4 +185,51 @@ func TestCICommands(t *testing.T) {
 		t.Fatalf("deleted runner: %v", err)
 	}
 	e.jsonOK(nil, with("secret", "delete", "deploy_key")...)
+}
+
+func TestSummarizeChecks(t *testing.T) {
+	concl := func(c apigen.Conclusion) *apigen.Conclusion { return &c }
+	done := apigen.JobStatusCompleted
+	cases := []struct {
+		name   string
+		cs     apigen.CheckSummary
+		want   apigen.CheckSummaryState
+		counts [5]int // total, pending, succeeded, skipped, failed
+	}{
+		{"none", apigen.CheckSummary{State: apigen.CheckSummaryStateFailure, Failed: 3, Total: 3}, apigen.CheckSummaryStateNone, [5]int{}},
+		{"missing required", apigen.CheckSummary{MissingRequired: []string{"build"}}, apigen.CheckSummaryStatePending, [5]int{}},
+		{"success", apigen.CheckSummary{Checks: []apigen.Check{
+			{Status: done, Conclusion: concl(apigen.ConclusionSuccess)},
+			{Status: done, Conclusion: concl(apigen.ConclusionSkipped)},
+		}}, apigen.CheckSummaryStateSuccess, [5]int{2, 0, 1, 1, 0}},
+		{"pending", apigen.CheckSummary{Checks: []apigen.Check{
+			{Status: done, Conclusion: concl(apigen.ConclusionSuccess)},
+			{Status: apigen.JobStatusInProgress},
+		}}, apigen.CheckSummaryStatePending, [5]int{2, 1, 1, 0, 0}},
+		{"failure", apigen.CheckSummary{Checks: []apigen.Check{
+			{Status: apigen.JobStatusInProgress},
+			{Status: done, Conclusion: concl(apigen.ConclusionFailure)},
+			{Status: done},
+		}, MissingRequired: []string{"lint"}}, apigen.CheckSummaryStateFailure, [5]int{3, 1, 0, 0, 2}},
+	}
+	for _, c := range cases {
+		cs := c.cs
+		summarizeChecks(&cs)
+		got := [5]int{cs.Total, cs.Pending, cs.Succeeded, cs.Skipped, cs.Failed}
+		if cs.State != c.want || got != c.counts {
+			t.Errorf("%s: state %s counts %v, want %s %v", c.name, cs.State, got, c.want, c.counts)
+		}
+	}
+}
+
+func TestRunFailedErrWithoutConclusion(t *testing.T) {
+	ok := apigen.ConclusionSuccess
+	if err := runFailedErr(&apigen.WorkflowRunDetail{Number: 1, Conclusion: &ok}, true); err != nil {
+		t.Fatalf("successful run: %v", err)
+	}
+	// A completed run without a conclusion used to panic.
+	err := runFailedErr(&apigen.WorkflowRunDetail{Number: 2}, false)
+	if e := toError(err); e.Exit != ExitError || !strings.Contains(e.Message, "#2") {
+		t.Fatalf("run without conclusion: %v", err)
+	}
 }

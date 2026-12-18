@@ -491,6 +491,16 @@ usually what you need to fix a build. --follow streams a running job's log.`,
 	return withOutput(cmd, "[]RunLogLine")
 }
 
+// runFailedErr is `run watch --exit-status`'s error for a completed run
+// that didn't succeed, or nil. A run can complete without a conclusion.
+func runFailedErr(run *apigen.WorkflowRunDetail, silent bool) error {
+	if run.Conclusion != nil && *run.Conclusion == apigen.ConclusionSuccess {
+		return nil
+	}
+	return &Error{Code: "run_failed", Exit: ExitError, silent: silent,
+		Message: fmt.Sprintf("run #%d %s", run.Number, orDefault(deref(strConclusion(run.Conclusion)), "completed without a conclusion"))}
+}
+
 func newRunWatchCmd(a *app) *cobra.Command {
 	var (
 		repoFlag   string
@@ -529,8 +539,8 @@ func newRunWatchCmd(a *app) *cobra.Command {
 					if err := a.print(cmd, run, func(w io.Writer) error { return a.printRun(w, run) }); err != nil {
 						return err
 					}
-					if exitStatus && (run.Conclusion == nil || *run.Conclusion != apigen.ConclusionSuccess) {
-						return &Error{Code: "run_failed", Exit: ExitError, Message: fmt.Sprintf("run #%d %s", run.Number, *run.Conclusion), silent: !a.out.jsonMode()}
+					if exitStatus {
+						return runFailedErr(run, !a.out.jsonMode())
 					}
 					return nil
 				}
@@ -986,6 +996,7 @@ func newPRChecksCmd(a *app) *cobra.Command {
 						keep = []apigen.Check{}
 					}
 					cs.Checks = keep
+					summarizeChecks(&cs)
 				}
 				if watch && cs.State == apigen.CheckSummaryStatePending {
 					if !a.out.jsonMode() {
@@ -1035,6 +1046,35 @@ func newPRChecksCmd(a *app) *cobra.Command {
 	cmd.Flags().BoolVar(&required, "required", false, "only required checks")
 	cmd.Flags().DurationVarP(&interval, "interval", "i", 5*time.Second, "polling interval with --watch")
 	return withOutput(cmd, "CheckSummary")
+}
+
+// summarizeChecks recomputes the counts and state of cs from cs.Checks and
+// cs.MissingRequired, by the server's rules (commitChecks), after the
+// checks were filtered.
+func summarizeChecks(cs *apigen.CheckSummary) {
+	cs.Total, cs.Pending, cs.Succeeded, cs.Skipped, cs.Failed = len(cs.Checks), 0, 0, 0, 0
+	for _, c := range cs.Checks {
+		switch {
+		case c.Status != apigen.JobStatusCompleted:
+			cs.Pending++
+		case c.Conclusion != nil && *c.Conclusion == apigen.ConclusionSuccess:
+			cs.Succeeded++
+		case c.Conclusion != nil && *c.Conclusion == apigen.ConclusionSkipped:
+			cs.Skipped++
+		default:
+			cs.Failed++
+		}
+	}
+	switch {
+	case cs.Failed > 0:
+		cs.State = apigen.CheckSummaryStateFailure
+	case cs.Pending > 0 || len(cs.MissingRequired) > 0:
+		cs.State = apigen.CheckSummaryStatePending
+	case cs.Total > 0:
+		cs.State = apigen.CheckSummaryStateSuccess
+	default:
+		cs.State = apigen.CheckSummaryStateNone
+	}
 }
 
 // ---- tgp admin runner / ci ----

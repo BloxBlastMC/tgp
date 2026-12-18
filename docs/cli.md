@@ -133,6 +133,10 @@ written anywhere.
 `PR` is a number (`12` or `#12`), a pull request URL, or a head branch name;
 left out, it's the pull request for the current git branch.
 
+`tgp pr checks --required` counts only the required checks (and required
+checks that haven't reported yet): the state, the exit status and `--watch`
+ignore the other checks.
+
 Run `tgp <command> --help` for flags and examples. CI is described in
 [ci.md](ci.md). Releases are described in
 [releases.md](releases.md).
