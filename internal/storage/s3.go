@@ -15,7 +15,6 @@ import (
 	"io"
 	"net/http"
 	"net/url"
-	"os"
 	"sort"
 	"strings"
 	"time"
@@ -46,7 +45,20 @@ type S3 struct {
 	base   *url.URL
 	client *http.Client
 	now    func() time.Time
+	// maxPut is the largest object sent in one PUT; bigger objects and
+	// objects of unknown size use multipart uploads of partSize parts.
+	maxPut, partSize int64
 }
+
+const (
+	// s3MaxPut is S3's limit for a single PUT.
+	s3MaxPut = 5 << 30
+	// s3PartSize is the part size of multipart uploads. Parts of bodies of
+	// unknown size are buffered in memory, one at a time.
+	s3PartSize = 8 << 20
+	// s3MaxParts is S3's limit on parts per upload.
+	s3MaxParts = 10000
+)
 
 // NewS3 validates the configuration. It doesn't contact the server; call
 // Check for that.
@@ -74,7 +86,7 @@ func NewS3(cfg S3Config) (*S3, error) {
 	if cfg.Insecure {
 		tr.TLSClientConfig = &tls.Config{InsecureSkipVerify: true} //nolint:gosec // explicitly configured
 	}
-	return &S3{cfg: cfg, base: u, client: &http.Client{Transport: tr}, now: time.Now}, nil
+	return &S3{cfg: cfg, base: u, client: &http.Client{Transport: tr}, now: time.Now, maxPut: s3MaxPut, partSize: s3PartSize}, nil
 }
 
 func (s *S3) objectKey(key string) (string, error) {
@@ -175,36 +187,151 @@ func s3Error(resp *http.Response) error {
 	return &S3Error{Status: resp.StatusCode, Code: e.Code, Message: e.Message}
 }
 
-// Put uploads an object. Objects of unknown size are spooled to a
-// temporary file first (S3 needs the length up front).
+// Put uploads an object. Objects up to 5 GiB of known size go in one PUT;
+// bigger ones, and ones of unknown size that don't fit in one part, use a
+// multipart upload (S3 needs each request's length up front, so parts of
+// unknown size are buffered in memory one at a time).
 func (s *S3) Put(ctx context.Context, key string, r io.Reader, size int64) error {
 	obj, err := s.objectKey(key)
 	if err != nil {
 		return err
 	}
-	if size < 0 {
-		f, err := os.CreateTemp("", "tgp-s3-*")
-		if err != nil {
-			return err
-		}
-		defer os.Remove(f.Name())
-		defer f.Close()
-		n, err := io.Copy(f, r)
-		if err != nil {
-			return err
-		}
-		if _, err := f.Seek(0, io.SeekStart); err != nil {
-			return err
-		}
-		r, size = f, n
+	if size >= 0 && size <= s.maxPut {
+		return s.putObject(ctx, obj, io.LimitReader(r, size), size)
 	}
+	if size >= 0 {
+		return s.putMultipart(ctx, obj, io.LimitReader(r, size), size)
+	}
+	var first bytes.Buffer
+	if _, err := io.CopyN(&first, r, s.partSize); errors.Is(err, io.EOF) {
+		return s.putObject(ctx, obj, &first, int64(first.Len()))
+	} else if err != nil {
+		return err
+	}
+	return s.putMultipart(ctx, obj, io.MultiReader(&first, r), -1)
+}
+
+func (s *S3) putObject(ctx context.Context, obj string, r io.Reader, size int64) error {
 	hdr := http.Header{"Content-Type": {"application/octet-stream"}}
-	resp, err := s.do(ctx, http.MethodPut, s.url(obj, nil), io.NopCloser(io.LimitReader(r, size)), size, unsignedPayload, hdr)
+	resp, err := s.do(ctx, http.MethodPut, s.url(obj, nil), io.NopCloser(r), size, unsignedPayload, hdr)
 	if err != nil {
 		return err
 	}
 	_, _ = io.Copy(io.Discard, resp.Body)
 	return resp.Body.Close()
+}
+
+type completeUpload struct {
+	XMLName xml.Name       `xml:"CompleteMultipartUpload"`
+	Parts   []completePart `xml:"Part"`
+}
+
+type completePart struct {
+	PartNumber int    `xml:"PartNumber"`
+	ETag       string `xml:"ETag"`
+}
+
+// putMultipart uploads r (size bytes, or -1 if unknown) in parts. Parts of
+// a known size stream straight from r; others are buffered. On failure the
+// upload is aborted so its parts don't linger (and cost) in the bucket.
+func (s *S3) putMultipart(ctx context.Context, obj string, r io.Reader, size int64) (err error) {
+	partSize := s.partSize
+	if size >= 0 {
+		partSize = max(partSize, (size+s3MaxParts-1)/s3MaxParts)
+	}
+	var created struct {
+		UploadID string `xml:"UploadId"`
+	}
+	hdr := http.Header{"Content-Type": {"application/octet-stream"}}
+	resp, err := s.do(ctx, http.MethodPost, s.url(obj, url.Values{"uploads": {""}}), nil, 0, "", hdr)
+	if err != nil {
+		return err
+	}
+	err = xml.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&created)
+	resp.Body.Close()
+	if err != nil || created.UploadID == "" {
+		return fmt.Errorf("storage: s3 create multipart upload: no upload ID (%v)", err)
+	}
+	id := created.UploadID
+	defer func() {
+		if err != nil {
+			actx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Minute)
+			defer cancel()
+			if resp, aerr := s.do(actx, http.MethodDelete, s.url(obj, url.Values{"uploadId": {id}}), nil, 0, "", nil); aerr == nil {
+				resp.Body.Close()
+			}
+		}
+	}()
+
+	var done completeUpload
+	var sent int64
+	var buf bytes.Buffer
+	for n := 1; ; n++ {
+		var body io.Reader
+		var length int64
+		if size >= 0 {
+			length = min(partSize, size-sent)
+			if length == 0 && n > 1 {
+				break
+			}
+			body = io.LimitReader(r, length)
+		} else {
+			buf.Reset()
+			if _, err := io.CopyN(&buf, r, partSize); err != nil && !errors.Is(err, io.EOF) {
+				return err
+			}
+			length = int64(buf.Len())
+			if length == 0 && n > 1 {
+				break
+			}
+			body = &buf
+		}
+		if n > s3MaxParts {
+			return fmt.Errorf("storage: s3: object larger than %d parts of %d MiB", s3MaxParts, partSize>>20)
+		}
+		q := url.Values{"partNumber": {fmt.Sprint(n)}, "uploadId": {id}}
+		resp, err := s.do(ctx, http.MethodPut, s.url(obj, q), io.NopCloser(body), length, unsignedPayload, nil)
+		if err != nil {
+			return err
+		}
+		_, _ = io.Copy(io.Discard, resp.Body)
+		resp.Body.Close()
+		etag := resp.Header.Get("ETag")
+		if etag == "" {
+			return fmt.Errorf("storage: s3 upload part %d: no ETag", n)
+		}
+		done.Parts = append(done.Parts, completePart{PartNumber: n, ETag: etag})
+		sent += length
+		if length < partSize {
+			break // a short part is the last one
+		}
+	}
+	if size >= 0 && sent != size {
+		return fmt.Errorf("storage: s3: body has %d of %d bytes", sent, size)
+	}
+	body, err := xml.Marshal(done)
+	if err != nil {
+		return err
+	}
+	sha := sha256.Sum256(body)
+	resp, err = s.do(ctx, http.MethodPost, s.url(obj, url.Values{"uploadId": {id}}), bytes.NewReader(body), int64(len(body)),
+		hex.EncodeToString(sha[:]), http.Header{"Content-Type": {"application/xml"}})
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	// CompleteMultipartUpload can fail after answering 200.
+	var res struct {
+		XMLName xml.Name
+		s3ErrorBody
+	}
+	if err := xml.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&res); err != nil {
+		return fmt.Errorf("storage: s3 complete multipart upload: %w", err)
+	}
+	if res.XMLName.Local == "Error" {
+		return &S3Error{Status: resp.StatusCode, Code: res.Code, Message: res.Message}
+	}
+	return nil
 }
 
 func (s *S3) Get(ctx context.Context, key string) (io.ReadCloser, error) {

@@ -110,7 +110,10 @@ as parts in blob storage with their hash state in the database, so chunked
 uploads work across several server nodes; on S3 each finished blob is
 assembled from its parts with one more copy. The parts are hashed again
 while they're assembled, so a blob is never stored under a digest its
-content doesn't match.
+content doesn't match. On S3, blobs over 5 GiB (and chunks sent without a
+length) are written with multipart uploads, so layers of any size work;
+an upload that fails is aborted, but a bucket lifecycle rule that aborts
+incomplete multipart uploads after a day is a good safety net.
 
 `tgp-server backup` includes the registry's database tables and, with
 local storage, its blobs; see [backup.md](backup.md).

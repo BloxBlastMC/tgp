@@ -5,11 +5,13 @@ import (
 	"context"
 	"encoding/xml"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -34,6 +36,12 @@ type fakeS3 struct {
 	mu      sync.Mutex
 	objects map[string][]byte
 	secret  string
+	// Multipart uploads in progress: upload ID -> part number -> data.
+	uploads      map[string]map[int][]byte
+	nextUpload   int
+	created      int
+	aborted      int
+	failComplete bool
 }
 
 func (f *fakeS3) verify(r *http.Request) bool {
@@ -69,6 +77,59 @@ func (f *fakeS3) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	key := strings.TrimPrefix(path, "/")
 	q := r.URL.Query()
 	switch {
+	case r.Method == http.MethodPost && q.Has("uploads"):
+		if f.uploads == nil {
+			f.uploads = map[string]map[int][]byte{}
+		}
+		f.nextUpload++
+		f.created++
+		id := fmt.Sprintf("up-%d", f.nextUpload)
+		f.uploads[id] = map[int][]byte{}
+		_, _ = io.WriteString(w, "<InitiateMultipartUploadResult><UploadId>"+id+"</UploadId></InitiateMultipartUploadResult>")
+	case r.Method == http.MethodPut && q.Has("uploadId"):
+		parts, ok := f.uploads[q.Get("uploadId")]
+		if !ok {
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = io.WriteString(w, "<Error><Code>NoSuchUpload</Code></Error>")
+			return
+		}
+		b, err := io.ReadAll(r.Body)
+		if err != nil || int64(len(b)) != r.ContentLength {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		n, _ := strconv.Atoi(q.Get("partNumber"))
+		parts[n] = b
+		w.Header().Set("ETag", fmt.Sprintf(`"etag-%d-%d"`, n, len(b)))
+	case r.Method == http.MethodPost && q.Has("uploadId"):
+		parts, ok := f.uploads[q.Get("uploadId")]
+		if !ok {
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = io.WriteString(w, "<Error><Code>NoSuchUpload</Code></Error>")
+			return
+		}
+		var cu completeUpload
+		if err := xml.NewDecoder(r.Body).Decode(&cu); err != nil {
+			f.t.Error(err)
+		}
+		if f.failComplete {
+			_, _ = io.WriteString(w, "<Error><Code>InternalError</Code><Message>try again</Message></Error>")
+			return
+		}
+		var obj []byte
+		for i, p := range cu.Parts {
+			if p.PartNumber != i+1 || p.ETag != fmt.Sprintf(`"etag-%d-%d"`, p.PartNumber, len(parts[p.PartNumber])) {
+				f.t.Errorf("part %d: %+v", i+1, p)
+			}
+			obj = append(obj, parts[p.PartNumber]...)
+		}
+		f.objects[key] = obj
+		delete(f.uploads, q.Get("uploadId"))
+		_, _ = io.WriteString(w, "<CompleteMultipartUploadResult><Key>"+key+"</Key></CompleteMultipartUploadResult>")
+	case r.Method == http.MethodDelete && q.Has("uploadId"):
+		delete(f.uploads, q.Get("uploadId"))
+		f.aborted++
+		w.WriteHeader(http.StatusNoContent)
 	case r.Method == http.MethodPut:
 		b, _ := io.ReadAll(r.Body)
 		if int64(len(b)) != r.ContentLength {
@@ -142,7 +203,7 @@ func TestS3(t *testing.T) {
 	if err := s.Put(ctx, "a/1", strings.NewReader("one"), 3); err != nil {
 		t.Fatal(err)
 	}
-	// Unknown size: spooled first.
+	// Unknown size (small enough for one PUT).
 	for _, k := range []string{"a/2", "a/3 x+y", "a/4", "b/1"} {
 		if err := s.Put(ctx, k, io.MultiReader(strings.NewReader("data-"), strings.NewReader(k)), -1); err != nil {
 			t.Fatal(k, err)
@@ -196,5 +257,83 @@ func TestS3VirtualHostURL(t *testing.T) {
 	}
 	if got := s.url("", url.Values{"list-type": {"2"}, "prefix": {"a b"}}).String(); got != "https://bkt.s3.eu-west-1.amazonaws.com/?list-type=2&prefix=a%20b" {
 		t.Fatal(got)
+	}
+}
+
+type failingReader struct {
+	r   io.Reader
+	err error
+}
+
+func (f *failingReader) Read(p []byte) (int, error) {
+	n, err := f.r.Read(p)
+	if err == io.EOF {
+		return n, f.err
+	}
+	return n, err
+}
+
+func TestS3Multipart(t *testing.T) {
+	ctx := context.Background()
+	f := &fakeS3{t: t, objects: map[string][]byte{}, secret: "SK"}
+	srv := httptest.NewServer(f)
+	defer srv.Close()
+	s, err := NewS3(S3Config{Endpoint: srv.URL, Bucket: "bucket", AccessKey: "AK", SecretKey: "SK", PathStyle: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.maxPut, s.partSize = 10, 4
+	get := func(key string) string {
+		t.Helper()
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		return string(f.objects[key])
+	}
+
+	// Known size over the single-PUT limit: parts stream from the reader.
+	if err := s.Put(ctx, "big", strings.NewReader("0123456789a"), 11); err != nil {
+		t.Fatal(err)
+	}
+	if got := get("big"); got != "0123456789a" || f.created != 1 {
+		t.Fatalf("known size: %q, %d uploads", got, f.created)
+	}
+	// Unknown size: one PUT if it fits in a part, else parts.
+	if err := s.Put(ctx, "small", io.MultiReader(strings.NewReader("abc")), -1); err != nil {
+		t.Fatal(err)
+	}
+	if got := get("small"); got != "abc" || f.created != 1 {
+		t.Fatalf("small unknown size: %q, %d uploads", got, f.created)
+	}
+	for _, body := range []string{"abcd", "abcdefgh", "abcdefghijk"} {
+		if err := s.Put(ctx, "u", io.MultiReader(strings.NewReader(body)), -1); err != nil {
+			t.Fatal(err)
+		}
+		if got := get("u"); got != body {
+			t.Fatalf("unknown size: %q, want %q", got, body)
+		}
+	}
+
+	// Failures abort the upload and store nothing.
+	boom := errors.New("boom")
+	if err := s.Put(ctx, "fail1", &failingReader{strings.NewReader("abcdefghij"), boom}, -1); !errors.Is(err, boom) {
+		t.Fatalf("failing reader: %v", err)
+	}
+	if err := s.Put(ctx, "fail2", strings.NewReader("short"), 20); err == nil {
+		t.Fatal("short body accepted")
+	}
+	f.failComplete = true
+	var se *S3Error
+	if err := s.Put(ctx, "fail3", strings.NewReader("abcdefghijkl"), 12); !errors.As(err, &se) || se.Code != "InternalError" {
+		t.Fatalf("failed completion: %v", err)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, k := range []string{"fail1", "fail2", "fail3"} {
+		if _, ok := f.objects[k]; ok {
+			t.Errorf("%s stored", k)
+		}
+	}
+	if len(f.uploads) != 0 || f.aborted != 3 {
+		t.Fatalf("uploads left %d, aborted %d", len(f.uploads), f.aborted)
 	}
 }
