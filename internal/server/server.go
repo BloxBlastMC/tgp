@@ -274,7 +274,8 @@ func (s *Server) Serve(ctx context.Context, ln net.Listener) error {
 	}
 	s.log.Info("shutting down", "timeout", timeout)
 	s.startDrainFn()
-	shCtx, cancel := context.WithTimeout(context.Background(), timeout)
+	deadline := time.Now().Add(timeout)
+	shCtx, cancel := context.WithDeadline(context.Background(), deadline)
 	defer cancel()
 	if err := srv.Shutdown(shCtx); err != nil {
 		s.log.Warn("shutdown timeout reached; closing remaining connections", "err", err)
@@ -286,7 +287,10 @@ func (s *Server) Serve(ctx context.Context, ln net.Listener) error {
 			serveErr = err
 		}
 	}
-	s.waitBackground(timeout)
+	// Background workers stopped with ctx and had the drain to finish: they
+	// share its deadline (plus a moment), so shutdown stays within about
+	// the timeout and the service manager's stop timeout isn't overrun.
+	s.waitBackground(max(time.Until(deadline), 5*time.Second))
 	return serveErr
 }
 
