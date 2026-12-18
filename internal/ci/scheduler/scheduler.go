@@ -9,6 +9,7 @@
 //   - its repository runs fewer than MaxPerRepo jobs;
 //   - its matrix group runs fewer than the strategy's max-parallel;
 //   - the runner has every label the job asks for;
+//   - a runner restricted to some repositories only runs their jobs;
 //   - host jobs (container: none) only go to idle runners whose host mode
 //     accepts them, and a runner running a host job gets nothing else.
 //
@@ -46,6 +47,10 @@ type Runner struct {
 	Online     bool
 	// HostMode is the runner's allow_host_jobs (runnerapi.Host*).
 	HostMode string
+	// Restricted runners run only jobs of the repositories in Repos (set
+	// by an admin). A restricted runner with no repositories runs nothing.
+	Restricted bool
+	Repos      map[int64]bool
 }
 
 // Job is a queued job.
@@ -116,6 +121,11 @@ func hostOK(r Runner, j Job) bool {
 	return !j.Host || (runnerapi.HostAccepts(r.HostMode, j.Trusted) && r.Busy == 0)
 }
 
+// RepoAllowed reports whether runner r may run jobs of repository repoID.
+func RepoAllowed(r Runner, repoID int64) bool {
+	return !r.Restricted || r.Repos[repoID]
+}
+
 func eligible(l Limits, st State, j Job) bool {
 	if l.MaxPerRepo > 0 && st.RepoRunning[j.RepoID] >= l.MaxPerRepo {
 		return false
@@ -138,7 +148,7 @@ func Pick(l Limits, r Runner, st State, queue []Job) (Job, bool) {
 	}
 	best := map[int64]*repoBest{}
 	for _, j := range queue {
-		if !HasLabels(r.Labels, j.Labels) || !eligible(l, st, j) || !hostOK(r, j) {
+		if !RepoAllowed(r, j.RepoID) || !HasLabels(r.Labels, j.Labels) || !eligible(l, st, j) || !hostOK(r, j) {
 			continue
 		}
 		b := best[j.RepoID]
@@ -207,13 +217,17 @@ func WaitReason(l Limits, runners []Runner, st State, j Job) string {
 	if l.MaxConcurrent > 0 && st.Running >= l.MaxConcurrent {
 		return fmt.Sprintf("Waiting: %d jobs are running across the instance (limit %d)", st.Running, l.MaxConcurrent)
 	}
-	matching, online, free, hostRefused := 0, 0, 0, 0
+	matching, online, free, hostRefused, repoRefused := 0, 0, 0, 0, 0
 	for _, r := range runners {
 		if r.Disabled || !HasLabels(r.Labels, j.Labels) {
 			continue
 		}
 		if j.Host && !runnerapi.HostAccepts(r.HostMode, j.Trusted) {
 			hostRefused++
+			continue
+		}
+		if !RepoAllowed(r, j.RepoID) {
+			repoRefused++
 			continue
 		}
 		matching++
@@ -230,6 +244,8 @@ func WaitReason(l Limits, runners []Runner, st State, j Job) string {
 		labels = "labels " + strings.Join(j.Labels, ", ")
 	}
 	switch {
+	case matching == 0 && repoRefused > 0:
+		return fmt.Sprintf("Waiting: the matching runners (%d) are restricted to other repositories; an admin can change that under Admin → Runners", repoRefused)
 	case j.Host && matching == 0 && !j.Trusted:
 		return `Waiting: no runner runs host jobs (container: none) for pull requests; that needs a runner with allow_host_jobs = "all", ideally a throwaway one`
 	case j.Host && matching == 0:

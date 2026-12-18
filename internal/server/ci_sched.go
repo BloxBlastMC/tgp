@@ -2,6 +2,8 @@ package server
 
 import (
 	"context"
+	"database/sql"
+	"errors"
 	"fmt"
 	"net/url"
 	"strconv"
@@ -22,13 +24,36 @@ func runnerOnline(r *model.Runner, now time.Time, cs ciSettings) bool {
 	return r.LastSeenAt != nil && now.Sub(*r.LastSeenAt) < cs.offlineAfter()
 }
 
-func toSchedRunner(r *model.Runner, busy int, now time.Time, cs ciSettings) scheduler.Runner {
+// toSchedRunner converts a runner; repos is its repository set (see
+// runnerRepoSets), used when the runner is restricted.
+func toSchedRunner(r *model.Runner, busy int, repos map[int64]bool, now time.Time, cs ciSettings) scheduler.Runner {
 	sr := scheduler.Runner{ID: r.ID, Labels: jsonStrings(r.Labels), Capacity: r.Capacity, Busy: busy, Disabled: r.Disabled,
-		Online: runnerOnline(r, now, cs), HostMode: r.HostMode}
+		Online: runnerOnline(r, now, cs), HostMode: r.HostMode, Restricted: r.RestrictRepos, Repos: repos}
 	if r.CPUPercent != nil {
 		sr.CPUPercent = *r.CPUPercent
 	}
 	return sr
+}
+
+// runnerRepoSets loads the repositories runners are restricted to, by
+// runner ID: all runners' when runnerID is 0, else that runner's.
+func runnerRepoSets(ctx context.Context, db bun.IDB, runnerID int64) (map[int64]map[int64]bool, error) {
+	var rows []model.RunnerRepo
+	q := db.NewSelect().Model(&rows)
+	if runnerID != 0 {
+		q = q.Where("runner_id = ?", runnerID)
+	}
+	if err := q.Scan(ctx); err != nil {
+		return nil, err
+	}
+	out := map[int64]map[int64]bool{}
+	for _, r := range rows {
+		if out[r.RunnerID] == nil {
+			out[r.RunnerID] = map[int64]bool{}
+		}
+		out[r.RunnerID][r.RepoID] = true
+	}
+	return out, nil
 }
 
 // schedState snapshots the running jobs.
@@ -97,6 +122,16 @@ func queuedJobs(ctx context.Context, db bun.IDB) ([]scheduler.Job, error) {
 	return out, nil
 }
 
+// lockAssignment serialises job assignment across server nodes (on
+// Postgres) so the limits hold; callers also hold s.ci.assignMu.
+func (s *Server) lockAssignment(ctx context.Context, tx bun.Tx) error {
+	if !s.db.IsPostgres() {
+		return nil
+	}
+	_, err := tx.ExecContext(ctx, "SELECT pg_advisory_xact_lock(7420001)")
+	return err
+}
+
 // assignJob picks a job for the runner and marks it started, atomically.
 func (s *Server) assignJob(ctx context.Context, rn *model.Runner) (*runnerapi.JobSpec, error) {
 	cs, err := s.ciSettings(ctx)
@@ -107,11 +142,8 @@ func (s *Server) assignJob(ctx context.Context, rn *model.Runner) (*runnerapi.Jo
 	defer s.ci.assignMu.Unlock()
 	var spec *runnerapi.JobSpec
 	err = s.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
-		if s.db.IsPostgres() {
-			// Serialise assignment across server nodes so the limits hold.
-			if _, err := tx.ExecContext(ctx, "SELECT pg_advisory_xact_lock(7420001)"); err != nil {
-				return err
-			}
+		if err := s.lockAssignment(ctx, tx); err != nil {
+			return err
 		}
 		st, perRunner, err := s.schedState(ctx, tx)
 		if err != nil {
@@ -121,8 +153,22 @@ func (s *Server) assignJob(ctx context.Context, rn *model.Runner) (*runnerapi.Jo
 		if err != nil || len(queue) == 0 {
 			return err
 		}
+		// Use the admin settings as stored now, not as loaded when the
+		// fetch began: a fetch long-polls, and a runner restricted (or
+		// disabled) meanwhile must not get a job it no longer may run.
+		cur := *rn
+		if err := tx.NewSelect().Model(&cur).Column("disabled", "restrict_repos").WherePK().Scan(ctx); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return nil // removed meanwhile
+			}
+			return err
+		}
+		repos, err := runnerRepoSets(ctx, tx, rn.ID)
+		if err != nil {
+			return err
+		}
 		now := s.now()
-		pick, ok := scheduler.Pick(cs.limits(), toSchedRunner(rn, perRunner[rn.ID], now, cs), st, queue)
+		pick, ok := scheduler.Pick(cs.limits(), toSchedRunner(&cur, perRunner[rn.ID], repos[rn.ID], now, cs), st, queue)
 		if !ok {
 			return nil
 		}
@@ -269,10 +315,14 @@ func (s *Server) waitReasons(ctx context.Context, jobs []*model.Job) (map[int64]
 	if err := s.db.NewSelect().Model(&rows).Scan(ctx); err != nil {
 		return nil, err
 	}
+	repos, err := runnerRepoSets(ctx, s.db, 0)
+	if err != nil {
+		return nil, err
+	}
 	now := s.now()
 	runners := make([]scheduler.Runner, len(rows))
 	for i, r := range rows {
-		runners[i] = toSchedRunner(r, perRunner[r.ID], now, cs)
+		runners[i] = toSchedRunner(r, perRunner[r.ID], repos[r.ID], now, cs)
 	}
 	for _, j := range queued {
 		out[j.ID] = scheduler.WaitReason(cs.limits(), runners, st, schedJob(j))

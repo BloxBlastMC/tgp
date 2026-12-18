@@ -451,7 +451,9 @@ func (s *Server) handleRunnerComplete(w http.ResponseWriter, r *http.Request) {
 
 // ---- admin ----
 
-func (s *Server) toAPIRunner(r *model.Runner, jobs []apigen.RunnerJob, now time.Time, cs ciSettings) apigen.Runner {
+// toAPIRunner converts a runner; repos are the names of the repositories
+// it is restricted to (see runnerRepoNames).
+func (s *Server) toAPIRunner(r *model.Runner, jobs []apigen.RunnerJob, repos []string, now time.Time, cs ciSettings) apigen.Runner {
 	status := apigen.Offline
 	switch {
 	case r.Disabled:
@@ -462,9 +464,13 @@ func (s *Server) toAPIRunner(r *model.Runner, jobs []apigen.RunnerJob, now time.
 	if jobs == nil {
 		jobs = []apigen.RunnerJob{}
 	}
+	if repos == nil || !r.RestrictRepos {
+		repos = []string{}
+	}
 	out := apigen.Runner{
 		Id: r.ID, Name: r.Name, Labels: jsonStrings(r.Labels), Status: status, Version: r.Version, Os: r.OS, Arch: r.Arch,
-		Capacity: r.Capacity, Busy: len(jobs), Jobs: jobs, LastSeenAt: r.LastSeenAt, CreatedAt: r.CreatedAt,
+		Capacity: r.Capacity, Busy: len(jobs), Jobs: jobs, AllRepos: !r.RestrictRepos, Repos: repos,
+		LastSeenAt: r.LastSeenAt, CreatedAt: r.CreatedAt,
 	}
 	if r.HostMode != "" {
 		hm := apigen.RunnerHostMode(r.HostMode)
@@ -506,6 +512,29 @@ func (s *Server) runnerJobs(ctx context.Context) (map[int64][]apigen.RunnerJob, 
 	return out, nil
 }
 
+// runnerRepoNames lists the names of the repositories runners are
+// restricted to, by runner ID: all runners' when runnerID is 0, else that
+// runner's.
+func runnerRepoNames(ctx context.Context, db bun.IDB, runnerID int64) (map[int64][]string, error) {
+	var rows []struct {
+		RunnerID int64  `bun:"runner_id"`
+		Name     string `bun:"name"`
+	}
+	q := db.NewSelect().TableExpr("runner_repos AS rr").ColumnExpr("rr.runner_id, r.name").
+		Join("JOIN repos AS r ON r.id = rr.repo_id").Order("rr.runner_id", "r.lower_name")
+	if runnerID != 0 {
+		q = q.Where("rr.runner_id = ?", runnerID)
+	}
+	if err := q.Scan(ctx, &rows); err != nil {
+		return nil, err
+	}
+	out := map[int64][]string{}
+	for _, r := range rows {
+		out[r.RunnerID] = append(out[r.RunnerID], r.Name)
+	}
+	return out, nil
+}
+
 func (s *Server) loadRunner(ctx context.Context, id int64) (*model.Runner, error) {
 	rn := new(model.Runner)
 	err := s.db.NewSelect().Model(rn).Where("id = ?", id).Scan(ctx)
@@ -529,6 +558,10 @@ func (a *api) ListRunners(ctx context.Context, _ apigen.ListRunnersRequestObject
 	if err != nil {
 		return nil, err
 	}
+	repos, err := runnerRepoNames(ctx, s.db, 0)
+	if err != nil {
+		return nil, err
+	}
 	queued, err := s.db.NewSelect().Model((*model.Job)(nil)).Where("status = ?", model.JobQueued).Count(ctx)
 	if err != nil {
 		return nil, err
@@ -540,26 +573,21 @@ func (a *api) ListRunners(ctx context.Context, _ apigen.ListRunnersRequestObject
 	now := s.now()
 	out := apigen.RunnerList{Runners: make([]apigen.Runner, len(rows)), QueuedJobs: int(queued), RunningJobs: int(running)}
 	for i, r := range rows {
-		out.Runners[i] = s.toAPIRunner(r, jobs[r.ID], now, cs)
+		out.Runners[i] = s.toAPIRunner(r, jobs[r.ID], repos[r.ID], now, cs)
 	}
 	return apigen.ListRunners200JSONResponse(out), nil
 }
 
 func (a *api) GetRunner(ctx context.Context, req apigen.GetRunnerRequestObject) (apigen.GetRunnerResponseObject, error) {
-	s := a.s
-	rn, err := s.loadRunner(ctx, req.Id)
+	rn, err := a.s.loadRunner(ctx, req.Id)
 	if err != nil {
 		return nil, err
 	}
-	cs, err := s.ciSettings(ctx)
+	out, err := a.runnerResponse(ctx, rn)
 	if err != nil {
 		return nil, err
 	}
-	jobs, err := s.runnerJobs(ctx)
-	if err != nil {
-		return nil, err
-	}
-	return apigen.GetRunner200JSONResponse(s.toAPIRunner(rn, jobs[rn.ID], s.now(), cs)), nil
+	return apigen.GetRunner200JSONResponse(out), nil
 }
 
 func (a *api) UpdateRunner(ctx context.Context, req apigen.UpdateRunnerRequestObject) (apigen.UpdateRunnerResponseObject, error) {
@@ -586,10 +614,37 @@ func (a *api) UpdateRunner(ctx context.Context, req apigen.UpdateRunnerRequestOb
 			cols = append(cols, "name")
 		}
 	}
-	if len(cols) > 0 {
+	repos := req.Body.Repos
+	if repos != nil && len(*repos) > maxRunnerRepos {
+		return nil, apierr.Validation("a runner can be restricted to at most %d repositories", maxRunnerRepos).WithDetails(map[string]any{"field": "repos"})
+	}
+	if len(cols) > 0 || repos != nil {
+		if repos != nil {
+			// Serialise with assignment (see assignJob), so no job is
+			// assigned under the old restriction once this returns.
+			s.ci.assignMu.Lock()
+			defer s.ci.assignMu.Unlock()
+		}
 		if err := s.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
-			if _, err := tx.NewUpdate().Model(rn).Column(cols...).WherePK().Exec(ctx); err != nil {
-				return err
+			if repos != nil {
+				if err := s.lockAssignment(ctx, tx); err != nil {
+					return err
+				}
+				change, err := s.setRunnerRepos(ctx, tx, rn, *repos)
+				if err != nil {
+					return err
+				}
+				if change != nil {
+					changes["repos"] = change
+				}
+			}
+			if len(cols) > 0 {
+				if _, err := tx.NewUpdate().Model(rn).Column(cols...).WherePK().Exec(ctx); err != nil {
+					return err
+				}
+			}
+			if len(changes) == 0 {
+				return nil
 			}
 			return s.record(ctx, tx, audit.RunnerUpdate, "runner", rn.Name, changes)
 		}); err != nil {
@@ -597,19 +652,102 @@ func (a *api) UpdateRunner(ctx context.Context, req apigen.UpdateRunnerRequestOb
 		}
 		s.ci.wake.notify()
 	}
-	return a.getRunnerResponse(ctx, rn)
-}
-
-func (a *api) getRunnerResponse(ctx context.Context, rn *model.Runner) (apigen.UpdateRunnerResponseObject, error) {
-	cs, err := a.s.ciSettings(ctx)
+	out, err := a.runnerResponse(ctx, rn)
 	if err != nil {
 		return nil, err
+	}
+	return apigen.UpdateRunner200JSONResponse(out), nil
+}
+
+// maxRunnerRepos bounds a runner's repository restriction.
+const maxRunnerRepos = 1000
+
+// setRunnerRepos restricts rn to the named repositories, or lifts the
+// restriction when names is empty. It returns the audit change (from/to:
+// "all" or the repository names), or nil when nothing changed.
+func (s *Server) setRunnerRepos(ctx context.Context, tx bun.Tx, rn *model.Runner, names []string) (map[string]any, error) {
+	ids := []int64{}
+	seen := map[int64]bool{}
+	for _, name := range names {
+		repo, err := s.repos.Get(ctx, tx, strings.TrimSpace(name))
+		if err != nil {
+			return nil, err
+		}
+		if !seen[repo.ID] {
+			seen[repo.ID] = true
+			ids = append(ids, repo.ID)
+		}
+	}
+	if err := tx.NewSelect().Model(rn).Column("restrict_repos").WherePK().Scan(ctx); err != nil {
+		return nil, err
+	}
+	before, err := runnerRepoSets(ctx, tx, rn.ID)
+	if err != nil {
+		return nil, err
+	}
+	restrict := len(ids) > 0
+	same := restrict == rn.RestrictRepos && (!restrict || len(before[rn.ID]) == len(ids))
+	for _, id := range ids {
+		same = same && before[rn.ID][id]
+	}
+	if same {
+		return nil, nil
+	}
+	describe := func() (any, error) {
+		if !rn.RestrictRepos {
+			return "all", nil
+		}
+		names, err := runnerRepoNames(ctx, tx, rn.ID)
+		if err != nil {
+			return nil, err
+		}
+		if names[rn.ID] == nil {
+			return []string{}, nil
+		}
+		return names[rn.ID], nil
+	}
+	from, err := describe()
+	if err != nil {
+		return nil, err
+	}
+	if _, err := tx.NewDelete().Model((*model.RunnerRepo)(nil)).Where("runner_id = ?", rn.ID).Exec(ctx); err != nil {
+		return nil, err
+	}
+	if restrict {
+		rows := make([]model.RunnerRepo, len(ids))
+		for i, id := range ids {
+			rows[i] = model.RunnerRepo{RunnerID: rn.ID, RepoID: id}
+		}
+		if _, err := tx.NewInsert().Model(&rows).Exec(ctx); err != nil {
+			return nil, err
+		}
+	}
+	rn.RestrictRepos = restrict
+	if _, err := tx.NewUpdate().Model(rn).Column("restrict_repos").WherePK().Exec(ctx); err != nil {
+		return nil, err
+	}
+	to, err := describe()
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{"from": from, "to": to}, nil
+}
+
+// runnerResponse is a runner as the admin API shows it.
+func (a *api) runnerResponse(ctx context.Context, rn *model.Runner) (apigen.Runner, error) {
+	cs, err := a.s.ciSettings(ctx)
+	if err != nil {
+		return apigen.Runner{}, err
 	}
 	jobs, err := a.s.runnerJobs(ctx)
 	if err != nil {
-		return nil, err
+		return apigen.Runner{}, err
 	}
-	return apigen.UpdateRunner200JSONResponse(a.s.toAPIRunner(rn, jobs[rn.ID], a.s.now(), cs)), nil
+	repos, err := runnerRepoNames(ctx, a.s.db, rn.ID)
+	if err != nil {
+		return apigen.Runner{}, err
+	}
+	return a.s.toAPIRunner(rn, jobs[rn.ID], repos[rn.ID], a.s.now(), cs), nil
 }
 
 func (a *api) DeleteRunner(ctx context.Context, req apigen.DeleteRunnerRequestObject) (apigen.DeleteRunnerResponseObject, error) {

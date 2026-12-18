@@ -1678,8 +1678,8 @@ export interface paths {
         options?: never;
         head?: never;
         /**
-         * Disable, enable or rename a runner (admin)
-         * @description A disabled runner finishes the jobs it has but gets no new ones.
+         * Disable, enable, rename or restrict a runner (admin)
+         * @description A disabled runner finishes the jobs it has but gets no new ones. A runner restricted to some repositories gets only their jobs; jobs it is running keep running.
          */
         patch: operations["updateRunner"];
         trace?: never;
@@ -3426,6 +3426,10 @@ export interface components {
             id: number;
             name: string;
             labels: string[];
+            /** @description The runner runs jobs of all repositories (it isn't restricted). */
+            all_repos: boolean;
+            /** @description The repositories a restricted runner runs jobs of; empty when all_repos is true. A restricted runner whose repositories were all deleted has none and runs no jobs. */
+            repos: string[];
             /** @enum {string} */
             status: "online" | "offline" | "disabled";
             version: string;
@@ -6788,6 +6792,8 @@ export interface operations {
                 "application/json": {
                     disabled?: boolean;
                     name?: string;
+                    /** @description Restrict the runner to these repositories (names); an empty array lifts the restriction so it runs jobs of all repositories. Omit to keep the current setting. */
+                    repos?: string[];
                 };
             };
         };

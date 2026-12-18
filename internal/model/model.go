@@ -374,9 +374,18 @@ type Runner struct {
 	MemoryPercent *float64   `bun:"memory_percent"`
 	Disabled      bool       `bun:"disabled"`
 	HostMode      string     `bun:"host_mode"`
+	RestrictRepos bool       `bun:"restrict_repos"` // runs only jobs of its runner_repos
 	LastSeenAt    *time.Time `bun:"last_seen_at"`
 	CreatedByID   *int64     `bun:"created_by_id"`
 	CreatedAt     time.Time  `bun:"created_at"`
+}
+
+// RunnerRepo is a repository a restricted runner may run jobs of.
+type RunnerRepo struct {
+	bun.BaseModel `bun:"table:runner_repos"`
+
+	RunnerID int64 `bun:"runner_id,pk"`
+	RepoID   int64 `bun:"repo_id,pk"`
 }
 
 type RunnerToken struct {

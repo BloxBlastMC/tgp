@@ -1805,8 +1805,10 @@ paths:
     patch:
       operationId: updateRunner
       tags: [admin, ci]
-      summary: Disable, enable or rename a runner (admin)
-      description: A disabled runner finishes the jobs it has but gets no new ones.
+      summary: Disable, enable, rename or restrict a runner (admin)
+      description: >-
+        A disabled runner finishes the jobs it has but gets no new ones.
+        A runner restricted to some repositories gets only their jobs; jobs it is running keep running.
       requestBody:
         required: true
         content:
@@ -1816,6 +1818,13 @@ paths:
               properties:
                 disabled: { type: boolean }
                 name: { type: string }
+                repos:
+                  type: array
+                  maxItems: 1000
+                  items: { type: string }
+                  description: >-
+                    Restrict the runner to these repositories (names); an empty array lifts the restriction
+                    so it runs jobs of all repositories. Omit to keep the current setting.
       responses:
         "200":
           description: Runner
@@ -3814,11 +3823,18 @@ components:
 
     Runner:
       type: object
-      required: [id, name, labels, status, version, os, arch, capacity, busy, jobs, created_at]
+      required: [id, name, labels, status, version, os, arch, capacity, busy, jobs, all_repos, repos, created_at]
       properties:
         id: { type: integer, format: int64 }
         name: { type: string }
         labels: { type: array, items: { type: string } }
+        all_repos: { type: boolean, description: The runner runs jobs of all repositories (it isn't restricted). }
+        repos:
+          type: array
+          items: { type: string }
+          description: >-
+            The repositories a restricted runner runs jobs of; empty when all_repos is true. A restricted runner
+            whose repositories were all deleted has none and runs no jobs.
         status: { type: string, enum: [online, offline, disabled] }
         version: { type: string }
         os: { type: string }
