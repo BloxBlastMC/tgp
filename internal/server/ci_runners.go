@@ -6,7 +6,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -276,6 +278,9 @@ func (s *Server) handleRunnerHeartbeat(w http.ResponseWriter, r *http.Request) {
 			// The runner no longer has this job (restarted or crashed).
 			job := j
 			if err := s.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+				if err := s.lockCIRepo(ctx, tx, job.RepoID); err != nil {
+					return err
+				}
 				if job.LogLines == 0 && !job.CancelRequested {
 					// Nothing ran: the runner never logged a line, so most
 					// likely it never received the job (the fetch response
@@ -434,6 +439,10 @@ func (s *Server) handleRunnerComplete(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	err := s.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+		// The repository's CI lock comes before any job or step row.
+		if err := s.lockCIRepo(ctx, tx, j.RepoID); err != nil {
+			return err
+		}
 		if err := s.applyStepUpdates(ctx, tx, j, req.Steps); err != nil {
 			return err
 		}
@@ -774,6 +783,17 @@ func (a *api) DeleteRunner(ctx context.Context, req apigen.DeleteRunnerRequestOb
 		var jobs []*model.Job
 		if err := tx.NewSelect().Model(&jobs).Where("runner_id = ? AND status = ?", rn.ID, model.JobInProgress).Scan(ctx); err != nil {
 			return err
+		}
+		// The jobs may span repositories: take their CI locks in
+		// ascending order, before any job row (see lockCIRepo).
+		repoIDs := map[int64]bool{}
+		for _, j := range jobs {
+			repoIDs[j.RepoID] = true
+		}
+		for _, id := range slices.Sorted(maps.Keys(repoIDs)) {
+			if err := s.lockCIRepo(ctx, tx, id); err != nil {
+				return err
+			}
 		}
 		for _, j := range jobs {
 			if err := s.completeJob(ctx, tx, j, model.ConclusionFailure, "The runner was removed by an admin", nil); err != nil {

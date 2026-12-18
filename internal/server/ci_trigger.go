@@ -393,6 +393,13 @@ func (s *Server) createRun(ctx context.Context, repo *model.Repo, ev *ciEvent, f
 	run := s.newRunRow(repo, ev, f, workflowDisplayName(w, f.Path), title)
 	oi := s.loadOrgInfo(ctx)
 	err = s.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+		// Admission decides from the repository's other runs (an active run
+		// of the concurrency group makes this one wait), so it holds the
+		// lock that run transitions, including the one releasing the group,
+		// take.
+		if err := s.lockCIRepo(ctx, tx, repo.ID); err != nil {
+			return err
+		}
 		n, err := nextRunNumber(ctx, tx, repo.ID)
 		if err != nil {
 			return err

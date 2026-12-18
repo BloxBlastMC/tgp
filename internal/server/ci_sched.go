@@ -123,7 +123,8 @@ func queuedJobs(ctx context.Context, db bun.IDB) ([]scheduler.Job, error) {
 }
 
 // lockAssignment serialises job assignment across server nodes (on
-// Postgres) so the limits hold; callers also hold s.ci.assignMu.
+// Postgres) so the limits hold; callers also hold s.ci.assignMu. It comes
+// before any repository CI lock (see lockCIRepo).
 func (s *Server) lockAssignment(ctx context.Context, tx bun.Tx) error {
 	if !s.db.IsPostgres() {
 		return nil
@@ -171,6 +172,13 @@ func (s *Server) assignJob(ctx context.Context, rn *model.Runner) (*runnerapi.Jo
 		pick, ok := scheduler.Pick(cs.limits(), toSchedRunner(&cur, perRunner[rn.ID], repos[rn.ID], now, cs), st, queue)
 		if !ok {
 			return nil
+		}
+		// Starting the job is a transition of its run: take the run's
+		// repository lock before touching the job row (see lockCIRepo), so
+		// a cancellation in progress finishes first and the job, then no
+		// longer queued, isn't handed out.
+		if err := s.lockCIRepo(ctx, tx, pick.RepoID); err != nil {
+			return err
 		}
 		token := runnerapi.JobTokenPrefix + auth.RandomToken(24)
 		hash := auth.HashToken(token)
@@ -395,6 +403,11 @@ func (s *Server) ciJanitor(ctx context.Context) error {
 		}
 		changed = true
 	}
+	if n, err := s.reconcileRuns(ctx); err != nil {
+		return fmt.Errorf("reconcile runs: %w", err)
+	} else if n > 0 {
+		changed = true
+	}
 	if changed {
 		s.ci.wake.notify()
 		s.ci.logs.notify()
@@ -426,6 +439,72 @@ func (s *Server) ciJanitor(ctx context.Context) error {
 		return fmt.Errorf("registry retention: %w", err)
 	}
 	return nil
+}
+
+// reconcileRuns repairs runs a lost transition left stuck (the state
+// machine serialises transitions, but a database from before that, or a
+// bug, may hold such runs): an active run none of whose jobs is queued or
+// running can only move on through advanceRun, which queues the pending
+// jobs whose needs are done or completes the run; and a concurrency group
+// with a waiting run but no active one starts its oldest waiting run. It
+// returns how many runs and groups it repaired.
+func (s *Server) reconcileRuns(ctx context.Context) (int, error) {
+	var stuck []*model.WorkflowRun
+	if err := s.db.NewSelect().Model(&stuck).
+		Where("wr.status IN (?)", bun.List([]string{model.RunQueued, model.RunInProgress})).
+		Where("NOT EXISTS (SELECT 1 FROM jobs AS j WHERE j.run_id = wr.id AND j.attempt = wr.attempt AND j.status IN (?))",
+			bun.List([]string{model.JobQueued, model.JobInProgress})).
+		Order("wr.id").Limit(500).Scan(ctx); err != nil {
+		return 0, err
+	}
+	n := 0
+	for _, run := range stuck {
+		moved := false
+		if err := s.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+			if err := s.lockRun(ctx, tx, run); err != nil {
+				return err
+			}
+			was := run.Status
+			queued, err := s.advanceRun(ctx, tx, run)
+			moved = queued || run.Status != was
+			return err
+		}); err != nil {
+			return n, err
+		}
+		if moved {
+			s.log.Warn("ci: repaired a stuck run", "run_id", run.ID, "status", run.Status)
+			n++
+		}
+	}
+	var groups []struct {
+		RepoID int64  `bun:"repo_id"`
+		Group  string `bun:"concurrency_group"`
+	}
+	if err := s.db.NewSelect().Model((*model.WorkflowRun)(nil)).ColumnExpr("DISTINCT wr.repo_id, wr.concurrency_group").
+		Where("wr.status = ? AND wr.concurrency_group <> ''", model.RunWaiting).
+		Where("NOT EXISTS (SELECT 1 FROM workflow_runs AS a WHERE a.repo_id = wr.repo_id AND a.concurrency_group = wr.concurrency_group AND a.status IN (?))",
+			bun.List([]string{model.RunQueued, model.RunInProgress})).
+		OrderExpr("wr.repo_id, wr.concurrency_group").Limit(500).Scan(ctx, &groups); err != nil {
+		return n, err
+	}
+	for _, g := range groups {
+		started := false
+		if err := s.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+			if err := s.lockCIRepo(ctx, tx, g.RepoID); err != nil {
+				return err
+			}
+			var err error
+			started, err = s.releaseGroup(ctx, tx, g.RepoID, g.Group)
+			return err
+		}); err != nil {
+			return n, err
+		}
+		if started {
+			s.log.Warn("ci: released an idle concurrency group", "repo_id", g.RepoID, "group", g.Group)
+			n++
+		}
+	}
+	return n, nil
 }
 
 // RunCIJanitor runs one janitor pass (tests).

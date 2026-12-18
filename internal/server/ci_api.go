@@ -317,9 +317,6 @@ func (a *api) CancelRun(ctx context.Context, req apigen.CancelRunRequestObject) 
 	}
 	user := mustPrincipal(ctx).User
 	if err := s.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
-		if err := tx.NewSelect().Model(run).WherePK().Scan(ctx); err != nil {
-			return err
-		}
 		return s.cancelRun(ctx, tx, run, "Cancelled by "+user.Username)
 	}); err != nil {
 		return nil, err
@@ -341,7 +338,7 @@ func (s *Server) rerun(ctx context.Context, repo *model.Repo, run *model.Workflo
 		return apierr.Conflict("run #%d is still running; cancel it or wait for it to finish", run.Number)
 	}
 	err := s.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
-		if err := tx.NewSelect().Model(run).WherePK().Scan(ctx); err != nil {
+		if err := s.lockRun(ctx, tx, run); err != nil {
 			return err
 		}
 		if run.Status != model.RunCompleted {

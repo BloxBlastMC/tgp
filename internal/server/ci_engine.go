@@ -22,6 +22,52 @@ import (
 // A job is pending until every job it needs has completed, then its if:
 // decides between queued and skipped. Queued jobs are handed to runners by
 // the scheduler (ci_sched.go). A run completes when all its jobs have.
+//
+// Locking. A transition reads a run's jobs and decides from all of them
+// (complete the run, queue a dependent job, start the next run of a
+// concurrency group), so two transitions of one repository must not
+// interleave: under READ COMMITTED each would miss the other's uncommitted
+// change. Every transaction that changes a run or its jobs therefore first
+// takes its repository's CI lock (lockCIRepo; a no-op on SQLite, which runs
+// one transaction at a time) and only then reads the run and touches job
+// and step rows. One lock per repository, not per run or per group,
+// because transitions span runs: finishing a run starts the next one of its
+// group, and a new run may cancel older runs of other groups. The order,
+// everywhere, is:
+//
+//	assignment lock (assignJob only) → repository CI lock(s), ascending
+//	repo ID → workflow_runs rows → jobs rows → job_steps rows
+//
+// A transaction that touches several repositories (deleting a runner)
+// takes their locks in ascending ID order before anything else.
+
+// ciRepoLockKey is the first key of the two-key advisory locks that
+// serialise a repository's run transitions on Postgres. (The two-key and
+// one-key lock spaces don't overlap, so it can't collide with
+// lockAssignment's.)
+const ciRepoLockKey = 7420002
+
+// lockCIRepo takes repository repoID's CI lock until tx ends (Postgres;
+// SQLite needs none). Taking it again in the same transaction is a no-op.
+func (s *Server) lockCIRepo(ctx context.Context, tx bun.IDB, repoID int64) error {
+	if s.ci.lockHook != nil {
+		s.ci.lockHook(repoID)
+	}
+	if !s.db.IsPostgres() {
+		return nil
+	}
+	_, err := tx.ExecContext(ctx, "SELECT pg_advisory_xact_lock(?, ?)", ciRepoLockKey, int32(repoID&0x7fffffff))
+	return err
+}
+
+// lockRun takes the CI lock of run's repository and reloads run, so the
+// caller decides from its current state.
+func (s *Server) lockRun(ctx context.Context, tx bun.IDB, run *model.WorkflowRun) error {
+	if err := s.lockCIRepo(ctx, tx, run.RepoID); err != nil {
+		return err
+	}
+	return tx.NewSelect().Model(run).WherePK().Scan(ctx)
+}
 
 // runJobs loads the jobs of a run's current attempt, in creation order.
 func runJobs(ctx context.Context, db bun.IDB, run *model.WorkflowRun) ([]*model.Job, error) {
@@ -225,29 +271,42 @@ func (s *Server) releaseConcurrency(ctx context.Context, tx bun.IDB, run *model.
 	if run.ConcurrencyGroup == "" {
 		return nil
 	}
-	active, err := tx.NewSelect().Model((*model.WorkflowRun)(nil)).
-		Where("repo_id = ? AND concurrency_group = ? AND status IN (?)", run.RepoID, run.ConcurrencyGroup, bun.List([]string{model.RunQueued, model.RunInProgress})).Exists(ctx)
-	if err != nil || active {
-		return err
-	}
-	next := new(model.WorkflowRun)
-	err = tx.NewSelect().Model(next).Where("repo_id = ? AND concurrency_group = ? AND status = ?", run.RepoID, run.ConcurrencyGroup, model.RunWaiting).
-		Order("id").Limit(1).Scan(ctx)
-	if err != nil {
-		return ignoreNoRows(err)
-	}
-	next.Status, next.UpdatedAt = model.RunQueued, s.now()
-	if _, err := tx.NewUpdate().Model(next).Column("status", "updated_at").WherePK().Exec(ctx); err != nil {
-		return err
-	}
-	_, err = s.advanceRun(ctx, tx, next)
+	_, err := s.releaseGroup(ctx, tx, run.RepoID, run.ConcurrencyGroup)
 	return err
 }
 
-// completeJob records a job's end and advances its run.
+// releaseGroup starts the oldest waiting run of a repository's concurrency
+// group if none of its runs is active, and reports whether it did. Callers
+// hold the repository's CI lock.
+func (s *Server) releaseGroup(ctx context.Context, tx bun.IDB, repoID int64, group string) (bool, error) {
+	active, err := tx.NewSelect().Model((*model.WorkflowRun)(nil)).
+		Where("repo_id = ? AND concurrency_group = ? AND status IN (?)", repoID, group, bun.List([]string{model.RunQueued, model.RunInProgress})).Exists(ctx)
+	if err != nil || active {
+		return false, err
+	}
+	next := new(model.WorkflowRun)
+	err = tx.NewSelect().Model(next).Where("repo_id = ? AND concurrency_group = ? AND status = ?", repoID, group, model.RunWaiting).
+		Order("id").Limit(1).Scan(ctx)
+	if err != nil {
+		return false, ignoreNoRows(err)
+	}
+	next.Status, next.UpdatedAt = model.RunQueued, s.now()
+	if _, err := tx.NewUpdate().Model(next).Column("status", "updated_at").WherePK().Exec(ctx); err != nil {
+		return false, err
+	}
+	_, err = s.advanceRun(ctx, tx, next)
+	return err == nil, err
+}
+
+// completeJob records a job's end and advances its run. It takes the
+// repository's CI lock first (see lockCIRepo), so of two jobs of a run
+// finishing at once the second sees the first one's result.
 func (s *Server) completeJob(ctx context.Context, tx bun.IDB, j *model.Job, conclusion, reason string, outputs map[string]string) error {
 	if j.Status == model.JobCompleted {
 		return nil
+	}
+	if err := s.lockCIRepo(ctx, tx, j.RepoID); err != nil {
+		return err
 	}
 	now := s.now()
 	j.Status, j.Conclusion, j.CompletedAt, j.TokenHash = model.JobCompleted, conclusion, &now, nil
@@ -323,8 +382,12 @@ func (s *Server) cancelJobs(ctx context.Context, tx bun.IDB, q *bun.SelectQuery,
 	return nil
 }
 
-// cancelRun cancels every unfinished job of a run.
+// cancelRun cancels every unfinished job of a run. It locks and reloads
+// run first.
 func (s *Server) cancelRun(ctx context.Context, tx bun.IDB, run *model.WorkflowRun, reason string) error {
+	if err := s.lockRun(ctx, tx, run); err != nil {
+		return err
+	}
 	if run.Status == model.RunCompleted {
 		return nil
 	}
@@ -353,7 +416,8 @@ func (s *Server) cancelRun(ctx context.Context, tx bun.IDB, run *model.WorkflowR
 
 // rerunRun starts a new attempt. With failedOnly, jobs that passed keep
 // their results (copied into the new attempt); with onlyJob, that job and
-// everything depending on it run again.
+// everything depending on it run again. Callers hold the repository's CI
+// lock (lockRun).
 func (s *Server) rerunRun(ctx context.Context, tx bun.IDB, run *model.WorkflowRun, failedOnly bool, onlyJob *model.Job) error {
 	old, err := runJobs(ctx, tx, run)
 	if err != nil {
