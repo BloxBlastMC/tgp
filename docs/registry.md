@@ -77,14 +77,14 @@ Admins set these under **Admin → Registry** or with
 
 | Setting | Default | What it does |
 | --- | --- | --- |
-| `quota_mb` | 10240 | Storage per repository. A blob is counted once per repository however many images use it. A push that would go over is refused with `DENIED` and a message saying how much is used. Uploads in progress count too: together they can hold at most the quota. 0 = no quota. |
+| `quota_mb` | 10240 | Storage per repository. A blob is counted once per repository however many images use it. A push that would go over is refused with `DENIED` and a message saying how much is used. Uploads in progress are limited too: one can hold at most the quota (a bigger blob could never be added), and together they can hold at most twice the quota, so a push interrupted midway can be retried at once. A refused upload is discarded. 0 = no quota. |
 | `untagged_retention_days` | 7 | Untagged versions older than this are deleted. Platform images inside a tagged multi-platform image are kept with it. |
 | `keep_last_tags` | 0 | Keep only the newest N tags matching `keep_last_tags_patterns` per image; older ones are deleted (and their versions then age out as untagged). 0 = keep every tag. |
 | `keep_last_tags_patterns` | `g*` | Globs of the tags `keep_last_tags` applies to, so moving tags like `master` or `latest` are never pruned. |
 
 Garbage collection runs with the CI janitor, at most once a minute:
 
-1. uploads nobody finished within a day are discarded;
+1. uploads no request has worked on for a day are discarded;
 2. surplus tags (`keep_last_tags`) are deleted;
 3. untagged versions past retention are deleted;
 4. blobs an image holds but none of its versions uses (an abandoned push, a
@@ -98,20 +98,28 @@ from losing its layers, including a re-push right after a delete, when the
 client finds the layers still there and skips uploading them.
 
 A repository can have at most 32 uploads in progress; more are refused with
-`TOOMANYREQUESTS` until some finish, are cancelled or expire.
+`TOOMANYREQUESTS` until some finish, are cancelled or expire. An upload no
+request has worked on for 15 minutes (an interrupted push) is discarded as
+soon as another upload to the repository starts, so it stops holding quota
+and an upload slot; a request streaming a long chunk keeps its upload
+active.
 
 ## Storage
 
-Blobs are content-addressed (`registry/blobs/sha256/<digest>`) in the same
-blob storage as CI artifacts (local disk or S3, see
+Blobs are content-addressed (`registry/blobs/sha256/<digest>-<generation>`)
+in the same blob storage as CI artifacts (local disk or S3, see
 [deployment.md](deployment.md)), stored once however many repositories use
-them. Manifests and tags live in the database. Uploads in progress are kept
+them. The generation is random, recorded with the blob in the database, and
+new each time a blob is stored, so a blob pushed again while the garbage
+collector is deleting its old copy never loses the new one; blobs stored by
+older versions have no generation suffix. Manifests and tags live in the database. Uploads in progress are kept
 as parts in blob storage with their hash state in the database, so chunked
 uploads work across several server nodes; on S3 each finished blob is
 assembled from its parts with one more copy. The parts are hashed again
 while they're assembled, so a blob is never stored under a digest its
 content doesn't match. On S3, blobs over 5 GiB (and chunks sent without a
-length) are written with multipart uploads, so layers of any size work;
+length) are written with multipart uploads, so layers of any size work (a
+chunk sent without a length is buffered 8 MiB at a time);
 an upload that fails is aborted, but a bucket lifecycle rule that aborts
 incomplete multipart uploads after a day is a good safety net.
 

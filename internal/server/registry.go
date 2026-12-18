@@ -13,6 +13,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -54,13 +55,31 @@ var (
 	errRegUploadUnknown = regErrorf(http.StatusNotFound, registry.CodeBlobUploadUnknown, "upload not found (it may have expired)")
 )
 
-// blobStorageKey is where a registry blob lives in storage.
-func blobStorageKey(digest string) string {
-	return "registry/blobs/sha256/" + strings.TrimPrefix(digest, "sha256:")
+// blobStorageKey is where a registry blob lives in storage. gen is the
+// copy's random generation (model.RegistryBlob.Gen): every time a blob is
+// stored it goes under a fresh key, so the garbage collector, which deletes
+// the key of the row it removed, never deletes a copy stored again since.
+// Blobs stored before generations existed have none.
+func blobStorageKey(digest, gen string) string {
+	key := "registry/blobs/sha256/" + strings.TrimPrefix(digest, "sha256:")
+	if gen != "" {
+		key += "-" + gen
+	}
+	return key
 }
 
-// maxOpenUploads caps the blob uploads in progress per repository.
-const maxOpenUploads = 32
+const (
+	// maxOpenUploads caps the blob uploads in progress per repository.
+	maxOpenUploads = 32
+	// uploadIdleTimeout: an upload no request has touched for this long
+	// is abandoned (an interrupted push); starting another upload in the
+	// repository discards it, so it doesn't hold quota or an upload slot
+	// until the garbage collector expires it a day later.
+	uploadIdleTimeout = 15 * time.Minute
+	// uploadHeartbeat is how often a request working on an upload marks
+	// it active (see regHeartbeat).
+	uploadHeartbeat = time.Minute
+)
 
 // uploadPrefix is where an upload's parts live; parts sit under the
 // repository's ID so deleting the repository removes them.
@@ -361,7 +380,7 @@ func (s *Server) regGetBlob(w http.ResponseWriter, r *http.Request, t *regTarget
 		w.WriteHeader(http.StatusOK)
 		return nil
 	}
-	rc, err := s.store.Get(ctx, blobStorageKey(digest))
+	rc, err := s.store.Get(ctx, blobStorageKey(digest, b.Gen))
 	if err != nil {
 		return regInternal(s, "open blob", err)
 	}
@@ -502,6 +521,63 @@ func (s *Server) regOpenUploads(ctx context.Context, repoID int64) (int, int64, 
 	return row.N, row.Bytes.Int64, err
 }
 
+// regDropIdleUploads discards a repository's uploads no request has
+// touched for uploadIdleTimeout. Each row is deleted only if it's still
+// idle, and its parts only after that, so an upload a client resumes at
+// that moment keeps its parts (its next chunk then finds it gone).
+func (s *Server) regDropIdleUploads(ctx context.Context, repoID int64) error {
+	cutoff := s.now().Add(-uploadIdleTimeout)
+	var ids []string
+	if err := s.db.NewSelect().TableExpr("registry_uploads AS ru").Join("JOIN registry_images AS ri ON ri.id = ru.image_id").
+		ColumnExpr("ru.id").Where("ri.repo_id = ? AND ru.updated_at < ?", repoID, cutoff).Scan(ctx, &ids); err != nil {
+		return err
+	}
+	for _, id := range ids {
+		res, err := s.db.NewDelete().Model((*model.RegistryUpload)(nil)).Where("id = ? AND updated_at < ?", id, cutoff).Exec(ctx)
+		if err != nil {
+			return err
+		}
+		if n, _ := res.RowsAffected(); n == 0 {
+			continue
+		}
+		if err := s.store.DeletePrefix(ctx, uploadPrefix(repoID, id)); err != nil {
+			// Deleting the repository removes them.
+			s.log.Warn("registry: delete idle upload parts", "upload", id, "err", err)
+		}
+	}
+	return nil
+}
+
+// regHeartbeat marks an upload active (updated_at) every uploadHeartbeat
+// until the returned function is called (which waits for it to stop), so
+// a request streaming a long chunk or assembling a big blob never has its
+// upload taken for abandoned.
+func (s *Server) regHeartbeat(ctx context.Context, id string) (stop func()) {
+	ctx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		every := uploadHeartbeat
+		if s.reg.heartbeat > 0 {
+			every = s.reg.heartbeat
+		}
+		t := time.NewTicker(every)
+		defer t.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-t.C:
+				_, _ = s.db.NewUpdate().Model((*model.RegistryUpload)(nil)).Set("updated_at = ?", s.now()).Where("id = ?", id).Exec(ctx)
+			}
+		}
+	}()
+	return func() {
+		cancel()
+		<-done
+	}
+}
+
 // ---- uploads ----
 
 func (s *Server) uploadURL(t *regTarget, id string) string {
@@ -545,11 +621,15 @@ func (s *Server) regStartUpload(w http.ResponseWriter, r *http.Request, p *Princ
 		}
 		// Not mountable: fall through to a normal upload, as the spec says.
 	}
+	if err := s.regDropIdleUploads(ctx, t.repo.ID); err != nil {
+		return regInternal(s, "expire uploads", err)
+	}
 	if n, _, err := s.regOpenUploads(ctx, t.repo.ID); err != nil {
 		return regInternal(s, "count uploads", err)
 	} else if n >= maxOpenUploads {
 		return regErrorf(http.StatusTooManyRequests, registry.CodeTooManyRequests,
-			"%s already has %d uploads in progress: finish or cancel some first (unfinished uploads expire after a day)", t.repo.Name, n)
+			"%s already has %d uploads in progress: finish or cancel some first (uploads idle for %d minutes are discarded)",
+			t.repo.Name, n, int(uploadIdleTimeout/time.Minute))
 	}
 	now := s.now()
 	up := &model.RegistryUpload{ID: auth.RandomToken(16), ImageID: img.ID, CreatedAt: now, UpdatedAt: now}
@@ -642,28 +722,49 @@ func (s *Server) regAppend(r *http.Request, t *regTarget, up *model.RegistryUplo
 	if err != nil {
 		return regInternal(s, "settings", err)
 	}
-	limit := int64(1) << 62
+	limit, blobLimited := int64(1)<<62, false
 	if rs.QuotaMB > 0 {
-		// The repository's uploads in progress (this one included) may
-		// together hold at most the quota, so many open uploads can't
-		// each fill it; completed blobs are checked against the quota
-		// when the upload finishes (regCheckQuota).
+		// A blob larger than the quota can never be added, so an upload
+		// may hold at most the quota. The repository's uploads in
+		// progress (this one included) may together hold at most twice
+		// the quota, so many open uploads can't each fill it, yet a push
+		// interrupted midway (whose uploads stay until they're idle for
+		// uploadIdleTimeout) can be retried at once. Completed blobs are
+		// checked against the quota when the upload finishes
+		// (regCheckQuota).
 		_, open, err := s.regOpenUploads(ctx, t.repo.ID)
 		if err != nil {
 			return regInternal(s, "usage", err)
 		}
-		limit = max(mb(rs.QuotaMB)-open, 0)
+		quota := mb(rs.QuotaMB)
+		limit = max(2*quota-open, 0)
+		if own := max(quota-up.Size, 0); own <= limit {
+			limit, blobLimited = own, true
+		}
+	}
+	refuse := func() *regErr {
+		// The client gives up on the blob; free what the upload holds.
+		s.regDropUpload(context.WithoutCancel(ctx), t.repo.ID, up)
+		if blobLimited {
+			return regErrorf(http.StatusForbidden, registry.CodeDenied,
+				"the blob is larger than the repository's %d MiB registry quota", rs.QuotaMB)
+		}
+		return regErrorf(http.StatusForbidden, registry.CodeDenied,
+			"the repository's uploads in progress would hold more than %d MiB (twice its registry quota): finish or cancel them (uploads idle for %d minutes are discarded)",
+			2*rs.QuotaMB, int(uploadIdleTimeout/time.Minute))
+	}
+	declared := r.ContentLength
+	if declared > limit {
+		return refuse()
 	}
 	hr := &hashingReader{r: r.Body, h: h, max: limit}
 	suffix := auth.RandomToken(8)
 	key := uploadPartKey(t.repo.ID, up.ID, up.Parts, suffix)
 	cleanup := func() { _ = s.store.Delete(context.WithoutCancel(ctx), key) }
-	declared := r.ContentLength
 	if err := s.store.Put(ctx, key, hr, declared); err != nil {
 		cleanup()
 		if hr.n > limit {
-			return regErrorf(http.StatusForbidden, registry.CodeDenied,
-				"the upload would take the repository's uploads in progress over its %d MiB registry quota", rs.QuotaMB)
+			return refuse()
 		}
 		return regErrorf(http.StatusBadRequest, registry.CodeBlobUploadInvalid, "storing the chunk failed: %v", err)
 	}
@@ -697,6 +798,7 @@ func (s *Server) regPatchUpload(w http.ResponseWriter, r *http.Request, t *regTa
 	if rerr != nil {
 		return rerr
 	}
+	defer s.regHeartbeat(r.Context(), up.ID)()
 	if rerr := s.regAppend(r, t, up); rerr != nil {
 		return rerr
 	}
@@ -720,6 +822,7 @@ func (s *Server) regCompleteUpload(w http.ResponseWriter, r *http.Request, t *re
 	if !registry.ValidDigest(digest) {
 		return regErrorf(http.StatusBadRequest, registry.CodeDigestInvalid, "invalid or missing digest %q (sha256 only)", digest)
 	}
+	defer s.regHeartbeat(ctx, up.ID)()
 	if rerr := s.regAppend(r, t, up); rerr != nil {
 		return rerr
 	}
@@ -738,7 +841,9 @@ func (s *Server) regCompleteUpload(w http.ResponseWriter, r *http.Request, t *re
 	}
 	// Store the blob, then link it. The garbage collector deletes only
 	// blobs nothing links, so once linked, a blob whose row is still there
-	// stays; if it collected the row between the two steps, store it again.
+	// stays; if it collected the row between the two steps, store it again
+	// (under a new generation, so the collector deleting the old copy
+	// leaves it alone).
 	for i := 0; ; i++ {
 		if rerr := s.regStoreBlob(ctx, t, up, digest); rerr != nil {
 			return rerr
@@ -764,8 +869,12 @@ func (s *Server) regCompleteUpload(w http.ResponseWriter, r *http.Request, t *re
 
 // regStoreBlob moves an upload's parts into the content-addressed blob
 // unless the blob is already stored. The parts are hashed again on the
-// way: storage keys are shared by every repository, so content that
-// doesn't match its digest must never land there.
+// way: blobs are shared by every repository, so content that doesn't match
+// its digest must never be recorded as the blob.
+//
+// The copy goes under a fresh generation key (see blobStorageKey) and is
+// recorded only if no row exists: when two uploads of the same blob race,
+// the one whose row lost deletes its own copy and nothing else.
 func (s *Server) regStoreBlob(ctx context.Context, t *regTarget, up *model.RegistryUpload, digest string) *regErr {
 	exists, err := s.db.NewSelect().Model((*model.RegistryBlob)(nil)).Where("digest = ?", digest).Exists(ctx)
 	if err != nil {
@@ -774,19 +883,40 @@ func (s *Server) regStoreBlob(ctx context.Context, t *regTarget, up *model.Regis
 	if exists {
 		return nil
 	}
+	gen := auth.RandomToken(8)
+	key := blobStorageKey(digest, gen)
 	vr := &verifyingReader{r: &partsReader{ctx: ctx, s: s, repoID: t.repo.ID, up: up}, h: sha256.New(), size: up.Size, digest: digest}
-	if err := s.store.Put(ctx, blobStorageKey(digest), vr, up.Size); err != nil {
+	if err := s.store.Put(ctx, key, vr, up.Size); err != nil {
+		// Backends don't commit a failed write; this is a safety net.
+		_ = s.store.Delete(context.WithoutCancel(ctx), key)
 		if errors.Is(vr.err, errBlobMismatch) {
 			s.regDropUpload(context.WithoutCancel(ctx), t.repo.ID, up)
 			return regErrorf(http.StatusBadRequest, registry.CodeDigestInvalid, "the stored upload doesn't match digest %s; upload the blob again", digest)
 		}
 		return regInternal(s, "store blob", err)
 	}
-	b := &model.RegistryBlob{Digest: digest, Size: up.Size, CreatedAt: s.now()}
-	if _, err := s.db.NewInsert().Model(b).On("CONFLICT (digest) DO NOTHING").Exec(ctx); err != nil {
+	s.regHook("blob-stored", digest, key)
+	b := &model.RegistryBlob{Digest: digest, Size: up.Size, Gen: gen, CreatedAt: s.now()}
+	res, err := s.db.NewInsert().Model(b).On("CONFLICT (digest) DO NOTHING").Exec(ctx)
+	if err != nil {
+		// The copy stays: if the insert committed after all, the row
+		// needs it (an unrecorded copy only wastes space).
 		return regInternal(s, "record blob", err)
 	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		// Another upload of the blob recorded its copy first.
+		if err := s.store.Delete(context.WithoutCancel(ctx), key); err != nil {
+			s.log.Warn("registry: delete duplicate blob", "digest", digest, "err", err)
+		}
+	}
 	return nil
+}
+
+// regHook calls the test hook, if any.
+func (s *Server) regHook(event, digest, key string) {
+	if h := s.reg.testHook; h != nil {
+		h(event, digest, key)
+	}
 }
 
 var errBlobMismatch = errors.New("registry: content doesn't match its digest")
@@ -1030,9 +1160,14 @@ func (s *Server) regPutManifest(w http.ResponseWriter, r *http.Request, p *Princ
 		// link restarts its garbage-collection grace period, and inside
 		// the transaction that adds the references it can't be collected
 		// between the check and the commit.
+		//
+		// The links are updated in digest order: on PostgreSQL each
+		// update locks its row until commit, and pushes sharing blobs
+		// must lock them in the same order (as regTouchLinks does) or
+		// they can deadlock.
 		var blobs []string
 		if !registry.IsIndex(mediaType) {
-			blobs = man.Blobs()
+			blobs = sortedUnique(man.Blobs())
 		}
 		for _, d := range blobs {
 			res, err := tx.NewUpdate().Model((*model.RegistryImageBlob)(nil)).Set("created_at = ?", now).
@@ -1158,7 +1293,7 @@ func (s *Server) regDeleteManifest(w http.ResponseWriter, r *http.Request, p *Pr
 // garbage collector finds them unused.
 func (s *Server) deleteManifest(ctx context.Context, t *regTarget, m *model.RegistryManifest) error {
 	err := s.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
-		if err := regTouchLinks(ctx, tx, s.now(), []int64{m.ID}); err != nil {
+		if err := regTouchLinks(ctx, tx, s.db.IsPostgres(), s.now(), []int64{m.ID}); err != nil {
 			return err
 		}
 		_, err := tx.NewDelete().Model((*model.RegistryManifest)(nil)).Where("id = ?", m.ID).Exec(ctx)
@@ -1176,11 +1311,39 @@ func (s *Server) deleteManifest(ctx context.Context, t *regTarget, m *model.Regi
 // client re-pushing the image right after sees the layers still there
 // (HEAD succeeds) and skips uploading them, so they must survive until
 // its manifest arrives.
-func regTouchLinks(ctx context.Context, db bun.IDB, now time.Time, manifestIDs []int64) error {
-	_, err := db.NewUpdate().Model((*model.RegistryImageBlob)(nil)).Set("created_at = ?", now).
-		Where(`EXISTS (SELECT 1 FROM registry_manifest_refs r JOIN registry_manifests m ON m.id = r.manifest_id
-			WHERE m.id IN (?) AND m.image_id = rib.image_id AND r.digest = rib.digest)`, bun.List(manifestIDs)).Exec(ctx)
+//
+// Call it in a transaction. On PostgreSQL the links are first locked in
+// (image, digest) order, the order manifest pushes update them in, since
+// a single UPDATE locks rows in whatever order it scans them and could
+// deadlock with a push. (SQLite runs one transaction at a time.)
+func regTouchLinks(ctx context.Context, tx bun.IDB, pg bool, now time.Time, manifestIDs []int64) error {
+	if pg {
+		var n []int64
+		if err := regLockLinksQuery(tx, manifestIDs).Scan(ctx, &n); err != nil {
+			return err
+		}
+	}
+	_, err := tx.NewUpdate().Model((*model.RegistryImageBlob)(nil)).Set("created_at = ?", now).
+		Where(regLinksUsedBy, bun.List(manifestIDs)).Exec(ctx)
 	return err
+}
+
+// regLinksUsedBy matches the blob links (rib) the manifests (?) use.
+const regLinksUsedBy = `EXISTS (SELECT 1 FROM registry_manifest_refs r JOIN registry_manifests m ON m.id = r.manifest_id
+	WHERE m.id IN (?) AND m.image_id = rib.image_id AND r.digest = rib.digest)`
+
+// regLockLinksQuery locks (PostgreSQL) the blob links the manifests use in
+// (image, digest) order.
+func regLockLinksQuery(tx bun.IDB, manifestIDs []int64) *bun.SelectQuery {
+	return tx.NewSelect().Model((*model.RegistryImageBlob)(nil)).ColumnExpr("rib.image_id").
+		Where(regLinksUsedBy, bun.List(manifestIDs)).Order("rib.image_id", "rib.digest").For("UPDATE OF rib")
+}
+
+// sortedUnique returns the distinct strings of ss, sorted.
+func sortedUnique(ss []string) []string {
+	out := append([]string(nil), ss...)
+	sort.Strings(out)
+	return slices.Compact(out)
 }
 
 // ---- tags and catalog ----

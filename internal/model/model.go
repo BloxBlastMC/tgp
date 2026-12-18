@@ -638,8 +638,11 @@ type WebhookDelivery struct {
 type RegistryBlob struct {
 	bun.BaseModel `bun:"table:registry_blobs,alias:rb"`
 
-	Digest    string    `bun:"digest,pk"`
-	Size      int64     `bun:"size"`
+	Digest string `bun:"digest,pk"`
+	Size   int64  `bun:"size"`
+	// Gen is the random suffix of the blob's storage key, empty for
+	// blobs stored before generations existed (see blobStorageKey).
+	Gen       string    `bun:"gen"`
 	CreatedAt time.Time `bun:"created_at"`
 }
 

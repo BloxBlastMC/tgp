@@ -64,6 +64,13 @@ type regState struct {
 	v   registrySettings
 	at  time.Time
 	set bool
+	// testHook, if set (tests only, before serving), is called at points
+	// where races are tested: "blob-stored" after an upload stored a blob
+	// copy (key) and before recording it, "gc-blob-unrecorded" after the
+	// garbage collector deleted a blob's row and before deleting its key.
+	testHook func(event, digest, key string)
+	// heartbeat overrides uploadHeartbeat (tests).
+	heartbeat time.Duration
 }
 
 func (s *Server) registrySettings(ctx context.Context) (registrySettings, error) {
@@ -140,7 +147,8 @@ func (s *Server) registryGC(ctx context.Context) error {
 		return err
 	}
 	now := s.now()
-	// 1. Uploads nobody finished within a day.
+	// 1. Uploads no request has worked on for a day (see regHeartbeat;
+	// starting an upload discards the repository's idle ones sooner).
 	var stale []struct {
 		model.RegistryUpload
 		RepoID int64 `bun:"repo_id"`
@@ -201,7 +209,7 @@ func (s *Server) registryGC(ctx context.Context) error {
 			break
 		}
 		err := s.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
-			if err := regTouchLinks(ctx, tx, now, ids); err != nil {
+			if err := regTouchLinks(ctx, tx, s.db.IsPostgres(), now, ids); err != nil {
 				return err
 			}
 			_, err := tx.NewDelete().Model((*model.RegistryManifest)(nil)).Where("rm.id IN (?)", bun.List(ids)).
@@ -222,21 +230,22 @@ func (s *Server) registryGC(ctx context.Context) error {
 		return fmt.Errorf("blob links: %w", err)
 	}
 	// 5. Blobs nothing links or references, after an hour.
-	var orphans []string
-	if err := s.db.NewSelect().Model((*model.RegistryBlob)(nil)).Column("digest").
+	var orphans []model.RegistryBlob
+	if err := s.db.NewSelect().Model(&orphans).Column("digest", "gen").
 		Where("created_at < ?", now.Add(-time.Hour)).
 		Where("NOT EXISTS (SELECT 1 FROM registry_image_blobs ib WHERE ib.digest = rb.digest)").
 		Where("NOT EXISTS (SELECT 1 FROM registry_manifest_refs r WHERE r.digest = rb.digest)").
-		Limit(1000).Scan(ctx, &orphans); err != nil {
+		Limit(1000).Scan(ctx); err != nil {
 		return fmt.Errorf("orphan blobs: %w", err)
 	}
-	for _, d := range orphans {
+	for _, b := range orphans {
 		// The row goes first, in one conditional statement that re-checks
-		// nothing links or references the blob, and the stored blob only
+		// nothing links or references the blob, and the stored copy only
 		// after it's committed. An upload of the same blob links it and
-		// then checks the row is still there, storing it again if not;
-		// a manifest push requires the row.
-		res, err := s.db.NewDelete().Model((*model.RegistryBlob)(nil)).Where("digest = ?", d).
+		// then checks the row is still there, storing it again if not; a
+		// manifest push requires the row. A blob stored again gets a new
+		// generation, so its key is never the one deleted here.
+		res, err := s.db.NewDelete().Model((*model.RegistryBlob)(nil)).Where("digest = ? AND gen = ?", b.Digest, b.Gen).
 			Where("NOT EXISTS (SELECT 1 FROM registry_image_blobs ib WHERE ib.digest = rb.digest)").
 			Where("NOT EXISTS (SELECT 1 FROM registry_manifest_refs r WHERE r.digest = rb.digest)").Exec(ctx)
 		if err != nil {
@@ -245,8 +254,10 @@ func (s *Server) registryGC(ctx context.Context) error {
 		if n, _ := res.RowsAffected(); n == 0 {
 			continue
 		}
-		if err := s.store.Delete(ctx, blobStorageKey(d)); err != nil {
-			s.log.Warn("registry: delete blob", "digest", d, "err", err)
+		key := blobStorageKey(b.Digest, b.Gen)
+		s.regHook("gc-blob-unrecorded", b.Digest, key)
+		if err := s.store.Delete(ctx, key); err != nil {
+			s.log.Warn("registry: delete blob", "digest", b.Digest, "err", err)
 		}
 	}
 	// 6. Images left empty.
