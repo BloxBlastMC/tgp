@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"database/sql"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -326,6 +327,15 @@ func (ld *loader) finish(ctx context.Context) error {
 				return err
 			}
 			if _, ok := kinds["id"]; !ok {
+				continue
+			}
+			// Only ids backed by a sequence (not text ids like sessions').
+			var seq sql.NullString
+			if err := ld.tx.NewRaw("SELECT pg_get_serial_sequence(?, 'id')", quoteIdent(t)).Scan(ctx, &seq); err != nil {
+				ld.abort()
+				return fmt.Errorf("find id sequence of %s: %w", t, err)
+			}
+			if !seq.Valid {
 				continue
 			}
 			q := fmt.Sprintf(`SELECT setval(pg_get_serial_sequence(?, 'id'), COALESCE((SELECT MAX(id) FROM %s), 0) + 1, false)`, quoteIdent(t))
