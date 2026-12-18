@@ -26,7 +26,7 @@ func TestCrossDialect(t *testing.T) {
 		t.Skip("TGP_TEST_POSTGRES_DSN not set")
 	}
 	ctx := context.Background()
-	schema := "tgp_backup_" + strings.ToLower(auth.RandomToken(6))
+	schema := "tgp_backup_" + strings.NewReplacer("-", "x", "_", "y").Replace(strings.ToLower(auth.RandomToken(6))) // a plain identifier
 	adminDB, err := db.Open(ctx, config.DatabaseConfig{Driver: "postgres", DSN: dsn})
 	if err != nil {
 		t.Fatal(err)
