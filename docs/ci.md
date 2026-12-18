@@ -119,6 +119,13 @@ How a host runner keeps jobs apart:
   aren't enforced; the job timeout, step timeouts and the log size limit
   always are. Cancelling or timing out kills the step's process group and
   every process in the job's scopes.
+- **Background processes.** A process a step starts in the background
+  keeps running into the job's later steps (start a server, then test
+  it), but not past the job: when it ends the runner kills every process
+  the job started. On Linux it finds them by `TGP_JOB_MARKER`, which every
+  step's environment carries, so daemons that left the step's process
+  group are found too, and a restarted runner kills what jobs of its
+  earlier run left; on other systems it kills the steps' process groups.
 - **Cleanup.** After the job the runner deletes its directories and
   removes what it created in Docker: buildx builders it made, then
   containers, networks, volumes, tags and images that appeared while it ran,

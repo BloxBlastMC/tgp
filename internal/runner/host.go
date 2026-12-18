@@ -3,12 +3,16 @@ package runner
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -85,7 +89,10 @@ var hostEnvAllow = []string{"PATH", "LANG", "LC_ALL", "TZ", "USER", "LOGNAME", "
 func (h *Host) Prepare(ctx context.Context, spec *runnerapi.JobSpec, containerEnv map[string]string, log io.Writer) (Env, error) {
 	root := filepath.Join(h.WorkDir, "host", "job-"+strconv.FormatInt(spec.ID, 10))
 	_ = os.RemoveAll(root) // a leftover from a crashed attempt
-	e := &hostEnv{h: h, job: spec.ID, root: root, res: spec.Resources}
+	nonce := make([]byte, 8)
+	_, _ = rand.Read(nonce)
+	e := &hostEnv{h: h, job: spec.ID, root: root, res: spec.Resources,
+		marker: fmt.Sprintf("%s-%d-%s", h.markerNS(), spec.ID, hex.EncodeToString(nonce))}
 	for _, d := range []string{e.Workspace(), e.TempDir(), e.home(), e.dockerConfig()} {
 		if err := os.MkdirAll(d, 0o700); err != nil {
 			return e, err
@@ -127,8 +134,12 @@ func (h *Host) Prepare(ctx context.Context, spec *runnerapi.JobSpec, containerEn
 	return e, nil
 }
 
-// Cleanup removes job directories left by an earlier run of the runner.
+// Cleanup removes job directories and kills processes left by jobs of an
+// earlier run of the runner.
 func (h *Host) Cleanup(context.Context) error {
+	if runtime.GOOS == "linux" {
+		killMarked(h.markerNS() + "-")
+	}
 	dirs, _ := filepath.Glob(filepath.Join(h.WorkDir, "host", "job-*"))
 	for _, d := range dirs {
 		_ = os.RemoveAll(d)
@@ -137,12 +148,47 @@ func (h *Host) Cleanup(context.Context) error {
 }
 
 type hostEnv struct {
-	h    *Host
-	job  int64
-	root string
-	res  runnerapi.Resources
-	base map[string]string
-	snap *dockerSnap
+	h      *Host
+	job    int64
+	root   string
+	res    runnerapi.Resources
+	base   map[string]string
+	snap   *dockerSnap
+	marker string // jobMarkerVar's value for this job's processes
+
+	mu    sync.Mutex
+	pgids []int // the steps' process groups (see killLeftovers)
+}
+
+// killLeftovers kills what the job's steps left running. On Linux every
+// process carrying the job's marker, wherever it went; elsewhere, where
+// other processes' environments can't be read, the steps' process groups
+// (a process that started its own group or session escapes that, and a
+// group's ID could in principle be reused by then; host runners in
+// production run on Linux).
+func (e *hostEnv) killLeftovers() {
+	if e.marker != "" && runtime.GOOS == "linux" {
+		killMarked(e.marker)
+		return
+	}
+	e.mu.Lock()
+	pgids := e.pgids
+	e.mu.Unlock()
+	for _, pg := range pgids {
+		_ = syscall.Kill(-pg, syscall.SIGKILL)
+	}
+}
+
+// markerNS starts the job markers of this runner (its work directory), so
+// at start it can kill what jobs of an earlier, crashed run left behind
+// without touching other runners' jobs.
+func (h *Host) markerNS() string {
+	dir, err := filepath.Abs(h.WorkDir)
+	if err != nil {
+		dir = h.WorkDir
+	}
+	sum := sha256.Sum256([]byte(dir))
+	return hex.EncodeToString(sum[:6])
 }
 
 func (e *hostEnv) Workspace() string    { return filepath.Join(e.root, "workspace") }
@@ -187,6 +233,9 @@ func (e *hostEnv) Exec(ctx context.Context, o ExecOptions) (int, error) {
 	for k, v := range o.Env {
 		env[k] = v
 	}
+	if e.marker != "" {
+		env[jobMarkerVar] = e.marker // last: a step can't drop out of cleanup by accident
+	}
 	keys := make([]string, 0, len(env))
 	for k := range env {
 		keys = append(keys, k)
@@ -205,7 +254,13 @@ func (e *hostEnv) Exec(ctx context.Context, o ExecOptions) (int, error) {
 		return syscall.Kill(-c.Process.Pid, syscall.SIGKILL)
 	}
 	c.WaitDelay = 2 * time.Second
-	err := c.Run()
+	err := c.Start()
+	if err == nil {
+		e.mu.Lock()
+		e.pgids = append(e.pgids, c.Process.Pid) // Setpgid: its group's ID
+		e.mu.Unlock()
+		err = c.Wait()
+	}
 	if ee, ok := err.(*exec.ExitError); ok && ctx.Err() == nil {
 		return ee.ExitCode(), nil
 	}
@@ -275,7 +330,10 @@ func (e *hostEnv) CopyInTar(_ context.Context, dir string, r io.Reader) error {
 func (e *hostEnv) Close(context.Context) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
+	// Background processes may run from one step into the next (a server
+	// started for later steps), but not past the job.
 	e.killScopes()
+	e.killLeftovers()
 	var errs []string
 	if e.snap != nil {
 		errs = append(errs, e.dockerCleanup(ctx)...)
