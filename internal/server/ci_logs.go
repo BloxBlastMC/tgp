@@ -307,6 +307,8 @@ func (s *Server) streamJobLogs(w http.ResponseWriter, r *http.Request) {
 		select {
 		case <-ctx.Done():
 			return
+		case <-s.draining.Done():
+			return // shutting down; the browser reconnects with Last-Event-ID
 		case <-wake:
 		case <-time.After(2 * time.Second): // other server nodes don't notify us
 		case <-ping.C:

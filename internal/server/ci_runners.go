@@ -227,6 +227,9 @@ func (s *Server) handleRunnerFetch(w http.ResponseWriter, r *http.Request) {
 		case <-deadline.C:
 			w.WriteHeader(http.StatusNoContent)
 			return
+		case <-s.draining.Done():
+			w.WriteHeader(http.StatusNoContent) // shutting down; the runner polls again
+			return
 		case <-wake:
 		case <-time.After(2 * time.Second): // jobs queued by other server nodes
 		}

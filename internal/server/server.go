@@ -65,6 +65,15 @@ type Server struct {
 
 	started     time.Time
 	healthCache healthState
+
+	// bg tracks background workers started by StartBackground, so
+	// shutdown can wait for them before the database is closed.
+	bg sync.WaitGroup
+	// draining is cancelled when graceful shutdown begins. Long-lived
+	// requests (log streams, runner long polls) end on it so they don't
+	// hold shutdown open; ordinary requests run to completion.
+	draining     context.Context
+	startDrainFn context.CancelFunc
 }
 
 // Options configures a Server.
@@ -100,6 +109,7 @@ func New(o Options) *Server {
 		hookSecret:  auth.RandomToken(32),
 		started:     time.Now().UTC(),
 	}
+	s.draining, s.startDrainFn = context.WithCancel(context.Background())
 	s.repos = &repos.Store{DB: o.DB, Git: o.Git, Root: o.Config.Repos.Root}
 	s.store = o.Storage
 	if s.store == nil {
@@ -223,13 +233,21 @@ func (s *Server) ListenAndServe(ctx context.Context) error {
 }
 
 // Serve is ListenAndServe on an existing listener.
+//
+// When ctx ends the server stops accepting connections and lets in-flight
+// requests (a git push, an upload) finish within the shutdown timeout.
+// Request contexts are not cancelled by ctx: they are only cancelled if
+// that timeout runs out. Background workers are then waited for, so the
+// caller can close the database safely once Serve returns.
 func (s *Server) Serve(ctx context.Context, ln net.Listener) error {
+	reqCtx, cancelReqs := context.WithCancel(context.WithoutCancel(ctx))
+	defer cancelReqs()
 	srv := &http.Server{
 		Handler:           s.Handler(),
 		ReadHeaderTimeout: 15 * time.Second,
 		IdleTimeout:       120 * time.Second,
 		ErrorLog:          slog.NewLogLogger(s.log.Handler(), slog.LevelWarn),
-		BaseContext:       func(net.Listener) context.Context { return ctx },
+		BaseContext:       func(net.Listener) context.Context { return reqCtx },
 	}
 	s.StartBackground(ctx)
 	if v, _ := s.hookURL.Load().(string); v == "" {
@@ -239,9 +257,12 @@ func (s *Server) Serve(ctx context.Context, ln net.Listener) error {
 	go func() { errCh <- srv.Serve(ln) }()
 	s.log.Info("tgp-server listening", "addr", ln.Addr().String())
 
+	var serveErr error
 	select {
-	case err := <-errCh:
-		return err
+	case serveErr = <-errCh:
+		if errors.Is(serveErr, http.ErrServerClosed) {
+			serveErr = nil
+		}
 	case <-ctx.Done():
 	}
 	timeout := s.cfg.Server.ShutdownTimeout.Duration
@@ -249,15 +270,32 @@ func (s *Server) Serve(ctx context.Context, ln net.Listener) error {
 		timeout = 30 * time.Second
 	}
 	s.log.Info("shutting down", "timeout", timeout)
+	s.startDrainFn()
 	shCtx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	if err := srv.Shutdown(shCtx); err != nil {
-		return err
+		s.log.Warn("shutdown timeout reached; closing remaining connections", "err", err)
+		cancelReqs()
+		_ = srv.Close()
 	}
-	if err := <-errCh; err != nil && !errors.Is(err, http.ErrServerClosed) {
-		return err
+	if serveErr == nil {
+		if err := <-errCh; err != nil && !errors.Is(err, http.ErrServerClosed) {
+			serveErr = err
+		}
 	}
-	return nil
+	s.waitBackground(timeout)
+	return serveErr
+}
+
+// waitBackground waits up to timeout for background workers to stop.
+func (s *Server) waitBackground(timeout time.Duration) {
+	done := make(chan struct{})
+	go func() { s.bg.Wait(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(timeout):
+		s.log.Warn("background workers still running at exit", "waited", timeout)
+	}
 }
 
 // loopbackURL turns a listener address like "[::]:3000" or "0.0.0.0:3000"

@@ -377,10 +377,16 @@ func (s *Server) ciJanitor(ctx context.Context) error {
 // RunCIJanitor runs one janitor pass (tests).
 func (s *Server) RunCIJanitor(ctx context.Context) error { return s.ciJanitor(ctx) }
 
-// StartBackground runs the CI janitor until ctx ends.
+// StartBackground runs the webhook worker and the CI janitor until ctx
+// ends. Serve waits for them (see waitBackground) before returning.
 func (s *Server) StartBackground(ctx context.Context) {
-	go s.runHookWorker(ctx)
+	s.bg.Add(2)
 	go func() {
+		defer s.bg.Done()
+		s.runHookWorker(ctx)
+	}()
+	go func() {
+		defer s.bg.Done()
 		t := time.NewTicker(10 * time.Second)
 		defer t.Stop()
 		for {
