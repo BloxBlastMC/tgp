@@ -136,6 +136,13 @@ func TestCIStorageLimitsAndScopes(t *testing.T) {
 	if r := art(main.ID, "name=big", 1<<20+1); r.status != 413 {
 		t.Fatalf("too big: %d %s", r.status, r.body)
 	}
+	// The repository's quota counts the artifacts it already has (120
+	// bytes): 1 MiB more no longer fits in a 1 MiB quota.
+	p.setCI(map[string]any{"artifact_max_mb": 2, "artifact_quota_mb": 1})
+	if r := art(main.ID, "name=fill", 1<<20); r.status != 413 {
+		t.Fatalf("over the repository quota: %d %s", r.status, r.body)
+	}
+	p.setCI(map[string]any{"artifact_max_mb": 1, "artifact_quota_mb": 0})
 	var arts []apigen.Artifact
 	p.tom.mustDo("GET", "/repos/game/runs/1/artifacts", nil, 200).decode(t, &arts)
 	if len(arts) != 1 || arts[0].SizeBytes != 120 || arts[0].ExpiresAt.Sub(arts[0].CreatedAt) != 72*time.Hour {

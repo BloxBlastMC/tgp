@@ -136,6 +136,7 @@ no limit.
 | `log_retention_days` | 90 | Logs of jobs older than this are deleted. |
 | `artifact_max_mb` | 2048 | Largest artifact (zipped) a job may upload. A single cache can't be bigger either. |
 | `artifact_retention_days` | 90 | Artifacts are deleted this long after upload. Workflows may ask for less with `retention-days`. |
+| `artifact_quota_mb` | 20480 | Space unexpired artifacts may use per repository. An upload that would exceed it fails. 0 = no limit. |
 | `cache_quota_mb` | 10240 | Cache space per repository. Above it, the least recently used caches are evicted. 0 = no limit. |
 | `cache_retention_days` | 7 | Caches nobody restored for this long are deleted. |
 | `release_asset_max_mb` | 2048 | Largest file that can be attached to a release. |

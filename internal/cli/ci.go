@@ -1299,7 +1299,7 @@ var ciSettingKeys = map[string]string{
 	"default_cpus": "float", "max_cpus": "float", "default_memory_mb": "int", "max_memory_mb": "int",
 	"default_pids": "int", "max_pids": "int", "default_timeout_minutes": "int", "max_timeout_minutes": "int",
 	"max_log_mb": "int", "log_retention_days": "int", "cancel_superseded": "bool",
-	"artifact_max_mb": "int", "artifact_retention_days": "int", "cache_quota_mb": "int", "cache_retention_days": "int",
+	"artifact_max_mb": "int", "artifact_retention_days": "int", "artifact_quota_mb": "int", "cache_quota_mb": "int", "cache_retention_days": "int",
 	"release_asset_max_mb": "int",
 }
 
@@ -1413,6 +1413,7 @@ func printCISettings(a *app, w io.Writer, s *apigen.CISettings) error {
 		{"log_retention_days", lim(s.LogRetentionDays)},
 		{"artifact_max_mb", strconv.Itoa(s.ArtifactMaxMb)},
 		{"artifact_retention_days", strconv.Itoa(s.ArtifactRetentionDays)},
+		{"artifact_quota_mb (per repo)", lim(s.ArtifactQuotaMb)},
 		{"cache_quota_mb (per repo)", lim(s.CacheQuotaMb)},
 		{"cache_retention_days (unused)", strconv.Itoa(s.CacheRetentionDays)},
 		{"release_asset_max_mb", strconv.Itoa(s.ReleaseAssetMaxMb)},

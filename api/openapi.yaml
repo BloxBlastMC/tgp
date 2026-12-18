@@ -4005,7 +4005,7 @@ components:
 
     CISettings:
       type: object
-      required: [max_concurrent_jobs, max_jobs_per_repo, max_queued_runs_per_repo, runner_max_cpu_percent, runner_offline_after_seconds, default_image, default_cpus, max_cpus, default_memory_mb, max_memory_mb, default_pids, max_pids, default_timeout_minutes, max_timeout_minutes, max_log_mb, log_retention_days, cancel_superseded, artifact_max_mb, artifact_retention_days, cache_quota_mb, cache_retention_days, release_asset_max_mb]
+      required: [max_concurrent_jobs, max_jobs_per_repo, max_queued_runs_per_repo, runner_max_cpu_percent, runner_offline_after_seconds, default_image, default_cpus, max_cpus, default_memory_mb, max_memory_mb, default_pids, max_pids, default_timeout_minutes, max_timeout_minutes, max_log_mb, log_retention_days, cancel_superseded, artifact_max_mb, artifact_retention_days, artifact_quota_mb, cache_quota_mb, cache_retention_days, release_asset_max_mb]
       properties:
         max_concurrent_jobs: { type: integer, minimum: 0, description: Jobs running at once across the instance; 0 = no limit beyond runner capacity. }
         max_jobs_per_repo: { type: integer, minimum: 0, description: Jobs one repository may run at once; 0 = no limit. }
@@ -4026,6 +4026,7 @@ components:
         cancel_superseded: { type: boolean, description: A new push to a branch or pull request cancels its older runs (not on the default branch or tags). }
         artifact_max_mb: { type: integer, minimum: 1, description: Largest artifact a job may upload (zipped). }
         artifact_retention_days: { type: integer, minimum: 1, description: Artifacts are deleted this long after upload; workflows may ask for less with retention-days. }
+        artifact_quota_mb: { type: integer, minimum: 0, description: Artifact space per repository (unexpired artifacts); uploads that would exceed it fail. 0 = no limit. }
         cache_quota_mb: { type: integer, minimum: 0, description: CI cache space per repository; the least recently used caches are evicted above it. 0 = no limit. }
         cache_retention_days: { type: integer, minimum: 1, description: Caches not used for this long are deleted. }
         release_asset_max_mb: { type: integer, minimum: 1, description: Largest file that can be attached to a release. }
@@ -4052,6 +4053,7 @@ components:
         cancel_superseded: { type: boolean }
         artifact_max_mb: { type: integer, minimum: 1 }
         artifact_retention_days: { type: integer, minimum: 1, maximum: 3650 }
+        artifact_quota_mb: { type: integer, minimum: 0 }
         cache_quota_mb: { type: integer, minimum: 0 }
         cache_retention_days: { type: integer, minimum: 1, maximum: 3650 }
         release_asset_max_mb: { type: integer, minimum: 1 }

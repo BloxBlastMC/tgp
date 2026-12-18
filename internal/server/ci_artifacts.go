@@ -73,8 +73,24 @@ func (s *Server) handleRunnerUploadArtifact(w http.ResponseWriter, r *http.Reque
 		apierr.Write(w, apierr.Conflict("an artifact named %q already exists in this run; use a different name or set overwrite: true", name))
 		return
 	}
+	limit := mb(cs.ArtifactMaxMB)
+	if cs.ArtifactQuotaMB > 0 {
+		// Unexpired artifacts count against the repository's quota.
+		var used int64
+		if err := s.db.NewSelect().Model((*model.Artifact)(nil)).ColumnExpr("COALESCE(SUM(size), 0)").
+			Where("repo_id = ? AND expires_at > ?", j.RepoID, s.now()).Scan(ctx, &used); err != nil {
+			apierr.Write(w, apierr.From(err))
+			return
+		}
+		left := mb(cs.ArtifactQuotaMB) - used
+		if left <= 0 {
+			apierr.Write(w, apierr.Validation("this repository's artifacts use its whole %d MB quota; delete old artifacts or ask an admin to raise artifact_quota_mb", cs.ArtifactQuotaMB))
+			return
+		}
+		limit = min(limit, left)
+	}
 	key := blobKey("artifacts", j.RepoID, ".zip")
-	size, sum, err := s.putBlob(ctx, key, r.Body, r.ContentLength, mb(cs.ArtifactMaxMB), "artifact "+strconv.Quote(name))
+	size, sum, err := s.putBlob(ctx, key, r.Body, r.ContentLength, limit, "artifact "+strconv.Quote(name))
 	if err != nil {
 		apierr.Write(w, apierr.From(err))
 		return

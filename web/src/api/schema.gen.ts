@@ -3652,6 +3652,8 @@ export interface components {
             artifact_max_mb: number;
             /** @description Artifacts are deleted this long after upload; workflows may ask for less with retention-days. */
             artifact_retention_days: number;
+            /** @description Artifact space per repository (unexpired artifacts); uploads that would exceed it fail. 0 = no limit. */
+            artifact_quota_mb: number;
             /** @description CI cache space per repository; the least recently used caches are evicted above it. 0 = no limit. */
             cache_quota_mb: number;
             /** @description Caches not used for this long are deleted. */
@@ -3679,6 +3681,7 @@ export interface components {
             cancel_superseded?: boolean;
             artifact_max_mb?: number;
             artifact_retention_days?: number;
+            artifact_quota_mb?: number;
             cache_quota_mb?: number;
             cache_retention_days?: number;
             release_asset_max_mb?: number;
