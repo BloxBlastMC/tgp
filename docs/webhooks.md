@@ -105,8 +105,9 @@ def valid(secret: bytes, body: bytes, header: str) -> bool:
 - **Success** is a 2xx answer within the timeout (10 seconds by default).
   Redirects aren't followed.
 - **Order.** A webhook's deliveries are sent one at a time, oldest first, so
-  the receiver sees events in the order they happened. Retries can still
-  arrive late.
+  the receiver sees events in the order they happened. A delivery waiting
+  for a retry holds back the later ones until it succeeds or fails for
+  good; redeliveries queue behind it too, pings go at once.
 - **Retries.** Network errors, timeouts, 5xx, 408 and 429 answers are retried
   after 15 s, 1 min, 5 min, 30 min and 2 h; then the delivery has failed.
   Other 4xx answers fail at once (the receiver refused the request).

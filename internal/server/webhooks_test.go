@@ -318,3 +318,43 @@ func TestWebhooksBlockLoopbackByDefault(t *testing.T) {
 		t.Fatalf("receiver got %v", got)
 	}
 }
+
+// A delivery waiting for a retry holds back the webhook's later ones.
+func TestWebhooksOrderSurvivesRetries(t *testing.T) {
+	p := newPREnv(t)
+	rcv := newReceiver(t)
+	var hook apigen.Webhook
+	p.mia.mustDo("POST", "/repos/game/webhooks", map[string]any{"url": rcv.srv.URL, "events": []string{"issues"}}, 201).decode(t, &hook)
+	rcv.reset()
+
+	rcv.mu.Lock()
+	rcv.fail = true
+	rcv.mu.Unlock()
+	p.tom.mustDo("POST", "/repos/game/issues", map[string]any{"title": "First"}, 201)
+	p.deliver()
+	rcv.mu.Lock()
+	rcv.fail = false
+	rcv.got = nil
+	rcv.mu.Unlock()
+
+	p.tom.mustDo("POST", "/repos/game/issues", map[string]any{"title": "Second"}, 201)
+	p.deliver()
+	if got := rcv.events(); len(got) != 0 {
+		t.Fatalf("a later delivery overtook one waiting for a retry: %v", got)
+	}
+
+	p.srv.ci.now = func() time.Time { return time.Now().Add(time.Minute) }
+	p.deliver()
+	p.srv.ci.now = nil
+	var titles []string
+	rcv.mu.Lock()
+	for _, g := range rcv.got {
+		issue, _ := g.payload["issue"].(map[string]any)
+		title, _ := issue["title"].(string)
+		titles = append(titles, title)
+	}
+	rcv.mu.Unlock()
+	if strings.Join(titles, ",") != "First,Second" {
+		t.Fatalf("delivery order: %v", titles)
+	}
+}
