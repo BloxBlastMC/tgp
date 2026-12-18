@@ -34,8 +34,11 @@ func newBackupCmd(o *rootOpts) *cobra.Command {
 blobs from local storage (CI logs, artifacts, caches, release assets) and
 the master key. It runs while the server is serving: the database is read
 from a consistent snapshot and repositories are copied refs-first, so the
-backup is consistent apart from pushes landing during the copy and blobs
-deleted (mostly by retention) after the database was dumped.
+backup is consistent apart from pushes landing during the copy. Blobs
+deleted while it runs are still included: the server removes a stored blob
+only a day after the row that referenced it (pending deletions are kept in
+the database and carried out by the restored server), so only a backup
+taking longer than that can miss one.
 
 The archive holds the master key, password hashes and encrypted secrets:
 store it like the server's own data. It's created readable only by you.

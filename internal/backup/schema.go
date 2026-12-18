@@ -2,6 +2,7 @@ package backup
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
 	"slices"
 	"strings"
@@ -157,4 +158,66 @@ func kindOf(typ string) kind {
 		return kindFloat
 	}
 	return kindText
+}
+
+// idHighWater returns the largest id each table with an id sequence has
+// handed out (sqlite_sequence for AUTOINCREMENT tables on SQLite, the id
+// column's sequence on PostgreSQL). Tables that never handed one out are
+// left out.
+func idHighWater(ctx context.Context, q bun.IDB, driver string, tables []string) (map[string]int64, error) {
+	out := map[string]int64{}
+	if driver != "postgres" {
+		var n int
+		if err := q.NewRaw(`SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'sqlite_sequence'`).Scan(ctx, &n); err != nil {
+			return nil, fmt.Errorf("read id sequences: %w", err)
+		}
+		if n == 0 {
+			return out, nil
+		}
+		var rows []struct {
+			Name string `bun:"name"`
+			Seq  int64  `bun:"seq"`
+		}
+		if err := q.NewRaw(`SELECT name, seq FROM sqlite_sequence`).Scan(ctx, &rows); err != nil {
+			return nil, fmt.Errorf("read id sequences: %w", err)
+		}
+		for _, r := range rows {
+			if r.Seq > 0 && slices.Contains(tables, r.Name) {
+				out[r.Name] = max(out[r.Name], r.Seq)
+			}
+		}
+		return out, nil
+	}
+	for _, t := range tables {
+		kinds, err := columnKinds(ctx, q, driver, t)
+		if err != nil {
+			return nil, err
+		}
+		if _, ok := kinds["id"]; !ok {
+			continue
+		}
+		var seq sql.NullString
+		if err := q.NewRaw(`SELECT pg_get_serial_sequence(?, 'id')`, quoteIdent(t)).Scan(ctx, &seq); err != nil {
+			return nil, fmt.Errorf("find id sequence of %s: %w", t, err)
+		}
+		if !seq.Valid || seq.String == "" {
+			continue
+		}
+		// The name comes from the catalog, quoted as needed.
+		var row struct {
+			LastValue int64 `bun:"last_value"`
+			IsCalled  bool  `bun:"is_called"`
+		}
+		if err := q.NewRaw(`SELECT last_value, is_called FROM `+seq.String).Scan(ctx, &row); err != nil {
+			return nil, fmt.Errorf("read id sequence of %s: %w", t, err)
+		}
+		v := row.LastValue
+		if !row.IsCalled {
+			v-- // nextval hasn't run yet: last_value is the next id
+		}
+		if v > 0 {
+			out[t] = v
+		}
+	}
+	return out, nil
 }

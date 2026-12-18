@@ -47,16 +47,21 @@ the server keeps running**:
 - The archive is written to a temporary file and renamed when complete,
   so a failed backup never leaves a truncated archive behind.
 
-The only gap: something created after the database snapshot, such as a
-repository or an uploaded asset, may be missing from the backup. Something
-deleted during the backup may leave a database row without its file: blob
-storage is copied after the database, while retention and registry garbage
-collection keep running. Those are nearly always files that were being
-cleaned up anyway (expired artifacts, caches and logs, registry blobs no
-image uses), and the restored server removes their rows again on its first
-cleanup pass. A file a user deleted during the backup (a release asset, say)
-can't be downloaded after restoring; delete it again. For a backup that
-is exact to the second, stop the server first.
+Something created after the database snapshot, such as a repository or an
+uploaded asset, may be missing from the backup. Deleted files don't leave
+gaps: the server removes a stored file (a release asset, artifact, cache,
+CI log or registry blob) from storage only **a day after** deleting the
+database row that referenced it. A file the snapshot still refers to is
+therefore still in storage when the backup copies blob storage, even if a
+user deleted it or retention expired it in the meantime; only a backup
+that takes longer than a day can miss one. Pending deletions are recorded
+in the database (the `blob_deletions` table), so a restored server carries
+them out when they're due. As a consequence, the space a deletion frees
+shows up on disk or in the S3 bucket up to a day later.
+
+The exception is a repository deleted while the backup runs: its git data
+may be missing from the archive. For a backup that is exact to the second,
+stop the server first.
 
 ### Scheduled backups
 
@@ -116,7 +121,12 @@ The restore:
 - writes repositories into `[repos] root`, and blobs into the configured
   storage. That can be S3 even if the backup came from local storage.
 - writes the backup's master key to `master_key_file`. A different key
-  already there is kept as `master.key.replaced-<time>`.
+  already there is kept as `master.key.replaced-<time>`;
+- keeps the deletions that were pending when the backup was taken: the
+  restored server deletes those files once they're due, as the original
+  would have. It also numbers new rows after every id the original server
+  handed out, so a new repository or job never takes the id of a deleted
+  one whose files are still waiting to be deleted.
 
 If a restore fails partway, empty the database and repository directory
 and run it again.
@@ -149,7 +159,8 @@ storage to S3.
 A gzip-compressed tar archive:
 
 ```
-manifest.json            format, tgp version, source database, schema migrations, contents
+manifest.json            format, tgp version, source database, schema migrations, contents,
+                         the largest id each table has handed out
 db/NNN-<table>.jsonl     per table, in load order: a header line {"table","columns"},
                          then one JSON array per row; binary values are {"$b": base64},
                          timestamps {"$t": RFC 3339}
