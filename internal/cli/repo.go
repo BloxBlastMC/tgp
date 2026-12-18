@@ -209,7 +209,7 @@ func newRepoCreateCmd(a *app) *cobra.Command {
 // server in the new repository's config so later fetches and pushes work.
 func gitClone(a *app, c *apiClient, x *apigen.Repo, dir string, extra []string) error {
 	args := []string{"clone"}
-	if c.t.Token != "" && os.Getenv("TGP_TOKEN") == "" {
+	if c.t.Token != "" && c.t.Source != "env" {
 		helper, err := helperCommand()
 		if err != nil {
 			return err
@@ -226,7 +226,7 @@ func gitClone(a *app, c *apiClient, x *apigen.Repo, dir string, extra []string) 
 	g.Stdin = a.io.In
 	g.Stdout = a.io.ErrOut
 	g.Stderr = a.io.ErrOut
-	if c.t.Token != "" && os.Getenv("TGP_TOKEN") != "" {
+	if c.t.Token != "" && c.t.Source == "env" {
 		// An env token isn't stored anywhere git's helper could read it
 		// later, so pass it for this command only.
 		g.Env = append(os.Environ(),

@@ -32,6 +32,13 @@ The config directory is `$TGP_CONFIG_DIR`, or `~/.config/tgp` on Linux.
 **Scripts and agents** can skip the stored login: set `TGP_HOST` and
 `TGP_TOKEN` and every command uses them.
 
+`TGP_TOKEN` is only sent to the server in `TGP_HOST`. Without `TGP_HOST`,
+it's sent only to your default login's server (or your only login's). It
+is never sent to another server, whether that server comes from `--host`,
+`-R host/name`, a URL argument, a git remote or another stored login:
+those use their stored login, or none. To use `TGP_TOKEN` with another
+server, set `TGP_HOST` to it.
+
 ## git over HTTPS
 
 ```sh
@@ -230,7 +237,7 @@ tgp api /api/v1/openapi.json --jq '.paths | keys' # the API spec (public)
 | Variable | |
 | --- | --- |
 | `TGP_HOST` | Server to use |
-| `TGP_TOKEN` | Token to use instead of the stored login |
+| `TGP_TOKEN` | Token to use instead of the stored login, for `TGP_HOST` (or your default login) only |
 | `TGP_CONFIG_DIR` | Config directory |
 | `TGP_NO_KEYRING=1` | Never use the OS keyring |
 | `TGP_NO_INPUT=1` | Never prompt |

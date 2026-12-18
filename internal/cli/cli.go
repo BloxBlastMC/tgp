@@ -96,7 +96,8 @@ is given, and exit codes are stable:
   0 ok, 1 error, 2 usage, 3 authentication, 4 forbidden, 5 not found,
   6 conflict/validation, 7 network/unavailable (retry may help)
 
-Environment: TGP_HOST, TGP_TOKEN (skip the stored login), TGP_CONFIG_DIR,
+Environment: TGP_HOST, TGP_TOKEN (skip the stored login; sent only to TGP_HOST,
+or to the default login without it), TGP_CONFIG_DIR,
 TGP_NO_KEYRING=1, TGP_DEBUG=1 (log HTTP requests), NO_COLOR.`,
 		SilenceUsage:  true,
 		SilenceErrors: true,
@@ -220,10 +221,32 @@ func (a *app) targetFor(base, key string) (*target, error) {
 		h.resolveToken(key)
 		t.User, t.Token, t.Source = h.User, h.token, h.tokenSource
 	}
-	if tok := os.Getenv("TGP_TOKEN"); tok != "" {
+	if tok := os.Getenv("TGP_TOKEN"); tok != "" && key != "" && key == a.envTokenKey() {
 		t.Token, t.Source, t.User = tok, "env", ""
 	}
 	return t, nil
+}
+
+// envTokenKey is the host key TGP_TOKEN belongs to: TGP_HOST's, else the
+// default login's (or the only login's). It's "" when there's none, so the
+// token is never sent to a server named only by --host, -R, a URL argument
+// or a git remote: it would otherwise leak to any host a command is pointed
+// at.
+func (a *app) envTokenKey() string {
+	if env := os.Getenv("TGP_HOST"); env != "" {
+		return hostKeyOf(env)
+	}
+	cfg, err := a.config()
+	if err != nil {
+		return ""
+	}
+	if cfg.DefaultHost != "" && cfg.Hosts[cfg.DefaultHost] != nil {
+		return cfg.DefaultHost
+	}
+	if names := cfg.hostNames(); len(names) == 1 {
+		return names[0]
+	}
+	return ""
 }
 
 // resolveHost picks the server: --host, TGP_HOST, the cwd's git remote, the
@@ -270,9 +293,12 @@ func (a *app) client() (*apiClient, error) {
 
 func (a *app) clientFor(t *target) (*apiClient, error) {
 	if t.Token == "" {
+		hint := fmt.Sprintf("run `tgp auth login --host %s`, or set TGP_HOST and TGP_TOKEN", t.Base)
+		if os.Getenv("TGP_TOKEN") != "" {
+			hint = fmt.Sprintf("TGP_TOKEN is only sent to TGP_HOST (or your default login); set TGP_HOST=%s to use it here, or run `tgp auth login --host %s`", t.Base, t.Base)
+		}
 		return nil, &Error{Code: CodeNotLoggedIn, Exit: ExitAuth,
-			Message: fmt.Sprintf("not logged in to %s", t.Key),
-			Hint:    fmt.Sprintf("run `tgp auth login --host %s`, or set TGP_TOKEN", t.Base)}
+			Message: fmt.Sprintf("not logged in to %s", t.Key), Hint: hint}
 	}
 	return newAPIClient(t)
 }
