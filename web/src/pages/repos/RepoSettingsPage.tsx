@@ -68,9 +68,14 @@ function useUpdateRepo() {
     mutationFn: (body: { name?: string; description?: string; default_branch?: string; archived?: boolean }) =>
       unwrap(api.PATCH('/repos/{repo}', { params: { path: { repo: name } }, body })),
     onSuccess: (r) => {
+      // The page reads the repository under the name in the URL, which may
+      // differ in case from the canonical r.name: update both entries, and
+      // move to the canonical URL whenever the two differ at all (including
+      // a case-only rename).
+      qc.setQueryData(repoQuery(name).queryKey, r)
       qc.setQueryData(repoQuery(r.name).queryKey, r)
       void qc.invalidateQueries({ queryKey: reposQuery.queryKey })
-      if (r.name.toLowerCase() !== name.toLowerCase()) void navigate({ to: '/$repo/settings', params: { repo: r.name } })
+      if (r.name !== name) void navigate({ to: '/$repo/settings', params: { repo: r.name } })
     },
   })
 }
