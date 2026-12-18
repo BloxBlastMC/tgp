@@ -280,3 +280,29 @@ func TestValidation(t *testing.T) {
 		t.Errorf("clean = %q", p)
 	}
 }
+
+// A tag can't shadow a branch of the same name.
+func TestResolveCommitPrefersBranchOverTag(t *testing.T) {
+	f := newFixture(t)
+	f.write("a.txt", "one\n")
+	first := f.commit("first")
+	f.write("a.txt", "two\n")
+	second := f.commit("second")
+	f.sh(f.work, "tag", "main", first)
+	f.sh(f.work, "push", "--quiet", "origin", "refs/tags/main")
+	r := f.g.Open(f.bare)
+	ctx := context.Background()
+	got, err := r.ResolveCommit(ctx, "main")
+	if err != nil || got != second {
+		t.Fatalf("ResolveCommit(main) = %s, %v; want branch tip %s", got, err, second)
+	}
+	if got, _ := r.ResolveCommit(ctx, "refs/tags/main"); got != first {
+		t.Fatalf("explicit tag ref = %s, want %s", got, first)
+	}
+	if got, _ := r.ResolveCommit(ctx, first); got != first {
+		t.Fatalf("full sha = %s, want %s", got, first)
+	}
+	if got, _ := r.ResolveCommit(ctx, first[:10]); got != first {
+		t.Fatalf("short sha = %s, want %s", got, first)
+	}
+}
