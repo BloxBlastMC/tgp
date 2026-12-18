@@ -148,6 +148,19 @@ func TestWebhooks(t *testing.T) {
 		push.payload["repository"].(map[string]any)["name"] != "game" || push.payload["sender"].(map[string]any)["login"] != "mia" {
 		t.Fatalf("push payload: %s", push.body)
 	}
+	if push.payload["forced"] != false {
+		t.Fatalf("fast-forward push reported as forced: %s", push.body)
+	}
+	rcv.reset()
+
+	// Rewriting history is reported as a forced push.
+	writeFile(t, p.dir, "a.txt", "1 amended")
+	p.g.must(p.dir, "commit", "-qa", "--amend", "-m", "Add a (amended)")
+	p.g.must(p.dir, "push", "-q", "--force", "origin", "feature")
+	p.deliver()
+	if push := rcv.find(t, "push"); push.payload["forced"] != true {
+		t.Fatalf("force push not reported as forced: %s", push.body)
+	}
 	rcv.reset()
 
 	// Issues: opened, labeled + assigned + edited in one update, comment.

@@ -91,7 +91,10 @@ func Run(kind string, stdin io.Reader, stderr io.Writer) int {
 			continue
 		}
 		u := Update{Old: f[0], New: f[1], Ref: f[2]}
-		if kind == PreReceive && !u.IsCreate() && !u.IsDelete() {
+		// Both hooks need this: post-receive uses it to skip closing
+		// keywords in rewritten history and to report forced pushes in
+		// webhooks. The old commit's objects still exist after the push.
+		if !u.IsCreate() && !u.IsDelete() {
 			u.Forced = !isAncestor(u.Old, u.New)
 		}
 		req.Updates = append(req.Updates, u)
