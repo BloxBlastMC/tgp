@@ -67,7 +67,8 @@ daemon can't reach the public host name, set `registry` in its
   (for example `crane delete`).
 
 Deleting a tag leaves its version; untagged versions are removed after the
-retention period. Deletes are recorded in the audit log and send `package`
+retention period. A platform image that a multi-platform image lists can't
+be deleted on its own (409): delete the multi-platform image first. Deletes are recorded in the audit log and send `package`
 webhooks.
 
 ## Quota and retention
