@@ -4,6 +4,7 @@ import { MutationCache, QueryCache, QueryClient, QueryClientProvider } from '@ta
 import { RouterProvider } from '@tanstack/react-router'
 import { ApiRequestError } from './api/client'
 import { ConfirmProvider, ToastProvider } from './components/ui'
+import { reloadForNewBuild } from './lib/chunks'
 import { clearAccountData } from './lib/session'
 import { makeRouter } from './routes/router'
 import '@fontsource-variable/inter'
@@ -41,6 +42,14 @@ const queryClient = new QueryClient({
 })
 
 const router = makeRouter(queryClient)
+
+// A lazily loaded chunk (or its CSS) failed to load: after a redeploy the
+// old hashed files are gone, so reload once to pick up the new build. If
+// that was just tried, the error reaches the route's error page instead,
+// which offers a manual reload.
+window.addEventListener('vite:preloadError', () => {
+  reloadForNewBuild()
+})
 
 createRoot(document.getElementById('root')!).render(
   <StrictMode>

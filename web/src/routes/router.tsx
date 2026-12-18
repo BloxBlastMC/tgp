@@ -1,12 +1,13 @@
 import { type QueryClient, useQuery } from '@tanstack/react-query'
-import { createRootRouteWithContext, createRoute, createRouter, Outlet, redirect } from '@tanstack/react-router'
-import { FileQuestion, Menu as MenuIcon } from 'lucide-react'
+import { createRootRouteWithContext, createRoute, createRouter, Outlet, redirect, useRouter, type ErrorComponentProps } from '@tanstack/react-router'
+import { FileQuestion, Menu as MenuIcon, RefreshCw } from 'lucide-react'
 import { useCallback, useState } from 'react'
 import { metaQuery, sessionQuery } from '../api/queries'
 import { CommandPalette, shortcutGroups } from '../components/CommandPalette'
 import { EmptyState, Page } from '../components/Page'
 import { Sidebar } from '../components/Sidebar'
-import { ButtonLink, Dialog, IconButton, Kbd } from '../components/ui'
+import { Button, ButtonLink, Dialog, ErrorState, IconButton, Kbd } from '../components/ui'
+import { isChunkLoadError } from '../lib/chunks'
 import { modKey, useCommands } from '../lib/commands'
 import { HomePage } from '../pages/home/HomePage'
 import { AdminAuditPage } from '../pages/admin/AdminAuditPage'
@@ -107,6 +108,50 @@ function NotFoundPage() {
   )
 }
 
+/**
+ * Shown in place of a route that failed to load or render. A failed code
+ * chunk almost always means tgp was redeployed since the tab was opened, so
+ * offer a reload rather than a retry that would fail the same way.
+ */
+function RouteError({ error, reset }: ErrorComponentProps) {
+  const router = useRouter()
+  if (isChunkLoadError(error))
+    return (
+      <Page title="Update available">
+        <EmptyState
+          icon={<RefreshCw size={20} />}
+          title="tgp has been updated"
+          action={
+            <Button variant="primary" onClick={() => window.location.reload()}>
+              Reload
+            </Button>
+          }
+        >
+          Reload the page to get the latest version.
+        </EmptyState>
+      </Page>
+    )
+  return (
+    <Page title="Something went wrong">
+      <ErrorState
+        className="p-0"
+        error={error}
+        action={
+          <Button
+            size="sm"
+            onClick={() => {
+              reset()
+              void router.invalidate()
+            }}
+          >
+            Retry
+          </Button>
+        }
+      />
+    </Page>
+  )
+}
+
 /** Below 768px the sidebar is a drawer; this bar opens it. */
 function MobileTopBar({ onOpen }: { onOpen: () => void }) {
   const meta = useQuery(metaQuery)
@@ -145,6 +190,8 @@ function AppLayout() {
 const rootRoute = createRootRouteWithContext<RouterContext>()({
   component: Outlet,
   notFoundComponent: NotFoundPage,
+  // Failures before the shell renders (e.g. loading the session).
+  errorComponent: RouteError,
 })
 
 const setupRoute = createRoute({
@@ -288,6 +335,7 @@ export function makeRouter(queryClient: QueryClient) {
     context: { queryClient },
     defaultPreload: 'intent',
     defaultPreloadStaleTime: 0,
+    defaultErrorComponent: RouteError,
   })
 }
 
