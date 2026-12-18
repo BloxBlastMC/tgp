@@ -39,6 +39,9 @@ type ciState struct {
 	// Test hooks; nil in production.
 	// lockHook sees every repository CI lock taken (lockCIRepo).
 	lockHook func(repoID int64)
+	// artifactStaged runs between storing an uploaded artifact's blob and
+	// recording it.
+	artifactStaged func()
 }
 
 func (s *Server) now() time.Time {

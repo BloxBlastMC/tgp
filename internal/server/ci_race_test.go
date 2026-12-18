@@ -1,16 +1,21 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
+	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/uptrace/bun"
 
 	"git.taile67276.ts.net/BloxBlast/tgp/internal/model"
+	"git.taile67276.ts.net/BloxBlast/tgp/internal/storage"
 )
 
 // These tests cover races between CI transitions. SQLite runs one
@@ -250,5 +255,72 @@ func TestCIRerunClaimsTheAttempt(t *testing.T) {
 	stale.Attempt = 1
 	if err := rerun(stale); !errors.Is(err, errRerunRace) {
 		t.Fatalf("re-run from a stale attempt: %v", err)
+	}
+}
+
+// Two uploads with different names both found room for themselves in the
+// repository's artifact quota and both were recorded, together exceeding
+// it. The quota is checked again when an upload is recorded.
+func TestCIArtifactQuotaConcurrentUploads(t *testing.T) {
+	p := newPREnv(t)
+	p.commit("main", ".tgp/workflows/ci.yml", quickWF, "CI")
+	rn := p.registerRunner(p.admin, "r1", 4)
+	job := rn.mustFetch()
+	p.setCI(map[string]any{"artifact_max_mb": 1, "artifact_quota_mb": 1})
+	art := func(name string, size int) resp {
+		return rn.send("PUT", fmt.Sprintf("/jobs/%d/artifacts?name=%s&overwrite=1", job.ID, name), bytes.Repeat([]byte("z"), size))
+	}
+	// 400 KiB used; two 500 KiB uploads each fit alone, not together.
+	if r := art("base", 400<<10); r.status != 201 {
+		t.Fatalf("base: %d %s", r.status, r.body)
+	}
+	// The second upload happens while the first is between storing its
+	// blob and recording it.
+	var fired atomic.Bool
+	var second resp
+	p.srv.ci.artifactStaged = func() {
+		if fired.CompareAndSwap(false, true) {
+			second = art("two", 500<<10)
+		}
+	}
+	first := art("one", 500<<10)
+	p.srv.ci.artifactStaged = nil
+	if second.status != 201 {
+		t.Fatalf("second upload: %d %s", second.status, second.body)
+	}
+	if first.status != 422 || first.code() != "validation_failed" {
+		t.Fatalf("first upload, over the quota once the second was recorded: %d %s", first.status, first.body)
+	}
+	var used int64
+	if err := p.db.NewSelect().Model((*model.Artifact)(nil)).ColumnExpr("COALESCE(SUM(size), 0)").Scan(t.Context(), &used); err != nil {
+		t.Fatal(err)
+	}
+	if used != 900<<10 {
+		t.Fatalf("recorded %d bytes of artifacts, want %d", used, 900<<10)
+	}
+	// The rejected upload's blob is gone: only base's and two's remain.
+	local, ok := p.srv.store.(*storage.Local)
+	if !ok {
+		t.Fatalf("store is %T", p.srv.store)
+	}
+	blobs := 0
+	if err := filepath.WalkDir(filepath.Join(local.Root, "artifacts"), func(_ string, d fs.DirEntry, err error) error {
+		if err == nil && !d.IsDir() {
+			blobs++
+		}
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if blobs != 2 {
+		t.Fatalf("%d artifact blobs stored, want 2", blobs)
+	}
+	// Replacing an artifact counts only the difference: 400 KiB base
+	// becomes 500 KiB (1000 KiB in all), which fits.
+	if r := art("base", 500<<10); r.status != 201 {
+		t.Fatalf("replace base: %d %s", r.status, r.body)
+	}
+	if r := art("three", 100<<10); r.status != 422 && r.status != 413 {
+		t.Fatalf("over the quota: %d %s", r.status, r.body)
 	}
 }
