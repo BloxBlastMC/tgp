@@ -512,6 +512,7 @@ function JobPanel({ repo, run, job }: { repo: string; run: WorkflowRunDetail; jo
             {job.status === 'pending' && <Alert tone="info">{job.wait_reason ?? (job.needs.length ? `Waiting for ${job.needs.join(', ')} to finish.` : 'Waiting to start.')}</Alert>}
             {logs.error && !logs.live && <Alert tone="warning">Couldn't load logs: {logs.error}</Alert>}
             {logs.truncated && <Alert tone="warning">The log reached the size limit; later output was dropped.</Alert>}
+            {logs.unavailable && <Alert tone="info">{logs.lines.length ? 'The rest of this log' : 'This log'} is no longer available. It may have expired under this instance's log retention setting.</Alert>}
             <ul className="flex flex-col overflow-hidden rounded-lg border border-border bg-surface-1" aria-label="Steps">
               {steps.map((s) => (
                 <StepSection key={s.number} step={s} lines={byStep.get(s.number) ?? []} jobRunning={job.status === 'in_progress'} />

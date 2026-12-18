@@ -271,6 +271,19 @@ export function appendLines(cur: LogLine[], more: LogLine[]): LogLine[] {
 
 type Job = Schemas['Job']
 
+/**
+ * Polls of a finished job's log that may return nothing new in a row before
+ * the viewer stops asking. The server never reports such a log complete once
+ * its lines have expired or been deleted, so polling would otherwise go on
+ * forever. A little slack covers the moment a job finishes.
+ */
+export const finishedLogMaxStalls = 3
+
+/** Whether to stop polling a job's log after `stalls` polls in a row returned no new lines. */
+export function stopLogPolling(running: boolean, stalls: number): boolean {
+  return !running && stalls >= finishedLogMaxStalls
+}
+
 export type JobGroup = { key: string; jobs: Job[] }
 
 /** Groups a run's jobs by workflow key (matrix jobs together), in order of first appearance. */

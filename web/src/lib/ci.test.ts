@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest'
 import {
   appendLines,
+  finishedLogMaxStalls,
+  stopLogPolling,
   checksHeadline,
   findMatches,
   logText,
@@ -167,5 +169,17 @@ describe('log search', () => {
     expect(logText(lines.slice(0, 1), false)).toBe('Compiling game\n')
     expect(logText(lines.slice(1, 2))).toBe('2026-11-13T00:00:00Z Error: boom\n')
     expect(logText([])).toBe('')
+  })
+})
+
+describe('stopLogPolling', () => {
+  it('keeps following a running job however long it is quiet', () => {
+    expect(stopLogPolling(true, 0)).toBe(false)
+    expect(stopLogPolling(true, 100)).toBe(false)
+  })
+  it('gives up on a finished job whose log stops growing', () => {
+    expect(stopLogPolling(false, 0)).toBe(false)
+    expect(stopLogPolling(false, finishedLogMaxStalls - 1)).toBe(false)
+    expect(stopLogPolling(false, finishedLogMaxStalls)).toBe(true)
   })
 })
