@@ -30,6 +30,8 @@ var (
 	ErrNotFound = errors.New("not found")
 	ErrNotDir   = errors.New("not a directory")
 	ErrNotFile  = errors.New("not a file")
+	// ErrTooLarge: the file is over the size limit for the operation.
+	ErrTooLarge = errors.New("file too large")
 )
 
 // Git runs git commands.

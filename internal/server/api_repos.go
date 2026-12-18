@@ -308,6 +308,8 @@ func gitErr(err error, what, p string) error {
 		return apierr.Validation("%q is a file, not a directory", p)
 	case errors.Is(err, git.ErrNotFile):
 		return apierr.Validation("%q is not a file", p)
+	case errors.Is(err, git.ErrTooLarge):
+		return apierr.Validation("%q is too large for this view (over %d KiB)", p, maxBlobBytes>>10)
 	}
 	return err
 }
@@ -626,7 +628,12 @@ func (a *api) GetBlame(ctx context.Context, req apigen.GetBlameRequestObject) (a
 	if err != nil {
 		return nil, err
 	}
-	ranges, err := g.Blame(ctx, commit, p)
+	release, err := a.s.acquireGit(ctx)
+	if err != nil {
+		return nil, apierr.New(http.StatusServiceUnavailable, apierr.CodeUnavailable, "the server is busy; try again shortly")
+	}
+	defer release()
+	ranges, err := g.Blame(ctx, commit, p, maxBlobBytes)
 	if err != nil {
 		return nil, gitErr(err, "file", p)
 	}
