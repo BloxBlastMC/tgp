@@ -2,9 +2,11 @@ package cli
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -176,6 +178,30 @@ func TestCICommands(t *testing.T) {
 	e.jsonOK(&rn, "admin", "runner", "edit", "1", "--disable", "--name", "builder")
 	if rn["status"] != "disabled" || rn["name"] != "builder" {
 		t.Fatalf("runner edit: %v", rn)
+	}
+	if rn["all_repos"] != true || len(rn["repos"].([]any)) != 0 {
+		t.Fatalf("new runner should run every repository's jobs: %v", rn)
+	}
+	// Restrict to repositories (names validated), shown in view and list.
+	e.jsonOK(&rn, "admin", "runner", "edit", "1", "--repos", "game, GAME")
+	if rn["all_repos"] != false || fmt.Sprint(rn["repos"]) != "[game]" {
+		t.Fatalf("runner restrict: %v", rn)
+	}
+	if r := e.ok("", "admin", "runner", "view", "1"); !regexp.MustCompile(`repositories:\s+game\n`).MatchString(r.stdout) {
+		t.Fatalf("runner view: %s", r.stdout)
+	}
+	if r := e.ok("", "admin", "runner", "list"); !strings.Contains(r.stdout, "REPOS") || !strings.Contains(r.stdout, "game") {
+		t.Fatalf("runner list: %s", r.stdout)
+	}
+	e.fail(ExitNotFound, "not_found", "admin", "runner", "edit", "1", "--repos", "nope", "--json")
+	e.fail(ExitUsage, CodeUsage, "admin", "runner", "edit", "1", "--repos", " , ", "--json")
+	e.fail(ExitUsage, CodeUsage, "admin", "runner", "edit", "1", "--repos", "game", "--all-repos", "--json")
+	if r := e.ok("", "admin", "runner", "edit", "1", "--all-repos"); !strings.Contains(r.stdout, "Runs jobs of: all") {
+		t.Fatalf("runner unrestrict: %s", r.stdout)
+	}
+	e.jsonOK(&rn, "admin", "runner", "view", "1")
+	if rn["all_repos"] != true || len(rn["repos"].([]any)) != 0 {
+		t.Fatalf("runner after --all-repos: %v", rn)
 	}
 	e.as(tomTok, func() {
 		e.fail(ExitForbidden, "forbidden", "admin", "runner", "list", "--json")
