@@ -2,9 +2,13 @@ package server
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/uptrace/bun"
 
 	"git.taile67276.ts.net/BloxBlast/tgp/internal/model"
 )
@@ -199,5 +203,52 @@ func TestCITransitionsTakeRepoLock(t *testing.T) {
 	var job model.Job
 	if err := p.db.NewSelect().Model(&job).Where("id = ?", j2).Scan(t.Context()); err != nil || job.Status != model.JobCompleted {
 		t.Fatalf("janitor: %s %v", job.Status, err)
+	}
+}
+
+// Two re-runs that both read finished attempt 1 used to both write attempt
+// 2, each inserting a set of jobs. The attempt is claimed conditionally:
+// the second gets a conflict and inserts nothing.
+func TestCIRerunClaimsTheAttempt(t *testing.T) {
+	p := newPREnv(t)
+	p.commit("main", ".tgp/workflows/ci.yml", quickWF, "CI")
+	rn := p.registerRunner(p.admin, "r1", 4)
+	rn.complete(rn.mustFetch().ID, "failure", nil)
+	if r := p.run(1); runState(r) != "completed/failure" {
+		t.Fatalf("setup: %s", runState(r))
+	}
+	ctx := t.Context()
+	// Both requests read the run before either re-runs it.
+	first, second := p.dbRun(1), p.dbRun(1)
+	rerun := func(run *model.WorkflowRun) error {
+		return p.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+			return p.srv.rerunRun(ctx, tx, run, false, nil)
+		})
+	}
+	if err := rerun(first); err != nil {
+		t.Fatal(err)
+	}
+	if err := rerun(second); !errors.Is(err, errRerunRace) {
+		t.Fatalf("second re-run of attempt 1: %v, want errRerunRace", err)
+	}
+	if r := p.dbRun(1); r.Attempt != 2 || r.Status != model.RunQueued {
+		t.Fatalf("run: attempt %d %s", r.Attempt, r.Status)
+	}
+	n, err := p.db.NewSelect().Model((*model.Job)(nil)).Where("run_id = ? AND attempt = 2", first.ID).Count(ctx)
+	if err != nil || n != 1 {
+		t.Fatalf("attempt 2 has %d jobs (%v), want 1", n, err)
+	}
+	// Through the API, a re-run of a run that is running again conflicts.
+	p.tom.mustDo("POST", "/repos/game/runs/1/rerun", nil, 409)
+	// A job of an older attempt can't be re-run.
+	rn.complete(rn.mustFetch().ID, "failure", nil)
+	old := p.dbJobs(first.ID, 1)["test"]
+	if res := p.tom.do("POST", fmt.Sprintf("/repos/game/jobs/%d/rerun", old.ID), nil); res.status != 409 {
+		t.Fatalf("re-run of an old attempt's job: %d %s", res.status, res.body)
+	}
+	stale := p.dbRun(1)
+	stale.Attempt = 1
+	if err := rerun(stale); !errors.Is(err, errRerunRace) {
+		t.Fatalf("re-run from a stale attempt: %v", err)
 	}
 }

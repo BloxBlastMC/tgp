@@ -344,10 +344,16 @@ func (s *Server) rerun(ctx context.Context, repo *model.Repo, run *model.Workflo
 		if run.Status != model.RunCompleted {
 			return apierr.Conflict("run #%d is already running again", run.Number)
 		}
+		if job != nil && job.Attempt != run.Attempt {
+			return apierr.Conflict("run #%d was re-run meanwhile; re-run a job of the latest attempt", run.Number)
+		}
 		if err := s.rerunRun(ctx, tx, run, failedOnly, job); err != nil {
 			var ae *apierr.Error
 			if errors.As(err, &ae) {
 				return err
+			}
+			if errors.Is(err, errRerunRace) {
+				return apierr.Conflict("run #%d was re-run meanwhile", run.Number)
 			}
 			if strings.Contains(err.Error(), "nothing to re-run") || strings.Contains(err.Error(), "no jobs") {
 				return apierr.Conflict("%s", err.Error())

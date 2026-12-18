@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sort"
 	"time"
@@ -414,11 +415,20 @@ func (s *Server) cancelRun(ctx context.Context, tx bun.IDB, run *model.WorkflowR
 	return err
 }
 
-// rerunRun starts a new attempt. With failedOnly, jobs that passed keep
-// their results (copied into the new attempt); with onlyJob, that job and
-// everything depending on it run again. Callers hold the repository's CI
-// lock (lockRun).
+// errRerunRace reports that a run changed since the caller read it: it is
+// running again, or another re-run already started the next attempt.
+var errRerunRace = errors.New("the run was re-run or changed meanwhile")
+
+// rerunRun starts a new attempt of a completed run. With failedOnly, jobs
+// that passed keep their results (copied into the new attempt); with
+// onlyJob, that job and everything depending on it run again. It claims
+// the next attempt with a conditional update, so of two re-runs that read
+// the same finished attempt only one starts a new one; the other gets
+// errRerunRace. Callers hold the repository's CI lock (lockRun).
 func (s *Server) rerunRun(ctx context.Context, tx bun.IDB, run *model.WorkflowRun, failedOnly bool, onlyJob *model.Job) error {
+	if run.Status != model.RunCompleted || (onlyJob != nil && onlyJob.Attempt != run.Attempt) {
+		return errRerunRace
+	}
 	old, err := runJobs(ctx, tx, run)
 	if err != nil {
 		return err
@@ -472,6 +482,7 @@ func (s *Server) rerunRun(ctx context.Context, tx bun.IDB, run *model.WorkflowRu
 		return fmt.Errorf("every job of run #%d passed; nothing to re-run", run.Number)
 	}
 	now := s.now()
+	prev := run.Attempt
 	run.Attempt++
 	run.Status, run.Conclusion, run.StatusReason, run.CancelRequested = model.RunQueued, "", "", false
 	run.StartedAt, run.CompletedAt, run.UpdatedAt = nil, nil, now
@@ -480,9 +491,15 @@ func (s *Server) rerunRun(ctx context.Context, tx bun.IDB, run *model.WorkflowRu
 		gh["run_attempt"] = float64(run.Attempt)
 		run.GitHubContext = mustJSON(gh)
 	}
-	if _, err := tx.NewUpdate().Model(run).Column("attempt", "status", "conclusion", "status_reason", "cancel_requested", "started_at", "completed_at", "updated_at", "github_context").
-		WherePK().Exec(ctx); err != nil {
+	res, err := tx.NewUpdate().Model(run).Column("attempt", "status", "conclusion", "status_reason", "cancel_requested", "started_at", "completed_at", "updated_at", "github_context").
+		WherePK().Where("attempt = ? AND status = ?", prev, model.RunCompleted).Exec(ctx)
+	if err != nil {
 		return err
+	}
+	if n, err := res.RowsAffected(); err != nil {
+		return err
+	} else if n == 0 {
+		return errRerunRace
 	}
 	s.hooksRun(ctx, tx, run, "requested")
 	for _, o := range old {
