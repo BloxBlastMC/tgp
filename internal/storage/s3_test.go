@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -335,5 +336,68 @@ func TestS3Multipart(t *testing.T) {
 	}
 	if len(f.uploads) != 0 || f.aborted != 3 {
 		t.Fatalf("uploads left %d, aborted %d", len(f.uploads), f.aborted)
+	}
+}
+
+// discardS3 accepts multipart uploads and throws the data away, checking
+// only each part's length.
+type discardS3 struct {
+	mu    sync.Mutex
+	parts []int64
+}
+
+func (d *discardS3) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	switch {
+	case r.Method == http.MethodPost && q.Has("uploads"):
+		fmt.Fprint(w, `<InitiateMultipartUploadResult><UploadId>u1</UploadId></InitiateMultipartUploadResult>`)
+	case r.Method == http.MethodPut && q.Has("partNumber"):
+		n, _ := io.Copy(io.Discard, r.Body)
+		d.mu.Lock()
+		d.parts = append(d.parts, n)
+		d.mu.Unlock()
+		w.Header().Set("ETag", `"e"`)
+	case r.Method == http.MethodPost && q.Has("uploadId"):
+		_, _ = io.Copy(io.Discard, r.Body)
+		fmt.Fprint(w, `<CompleteMultipartUploadResult><ETag>"e"</ETag></CompleteMultipartUploadResult>`)
+	default:
+		w.WriteHeader(http.StatusOK)
+	}
+}
+
+// trickleReader yields at most 1000 bytes per Read, n in all.
+type trickleReader struct{ n int }
+
+func (t *trickleReader) Read(p []byte) (int, error) {
+	if t.n == 0 {
+		return 0, io.EOF
+	}
+	m := min(len(p), 1000, t.n)
+	t.n -= m
+	return m, nil
+}
+
+// An upload of unknown size buffers exactly one part.
+func TestS3UnknownSizeMemory(t *testing.T) {
+	d := &discardS3{}
+	srv := httptest.NewServer(d)
+	defer srv.Close()
+	s, err := NewS3(S3Config{Endpoint: srv.URL, Bucket: "bucket", AccessKey: "AK", SecretKey: "SK", PathStyle: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const total = 3*s3PartSize + 12345
+	var before, after runtime.MemStats
+	runtime.GC()
+	runtime.ReadMemStats(&before)
+	if err := s.Put(context.Background(), "big", &trickleReader{n: total}, -1); err != nil {
+		t.Fatal(err)
+	}
+	runtime.ReadMemStats(&after)
+	if got := fmt.Sprint(d.parts); got != fmt.Sprint([]int64{s3PartSize, s3PartSize, s3PartSize, 12345}) {
+		t.Fatalf("parts %s", got)
+	}
+	if alloc := after.TotalAlloc - before.TotalAlloc; alloc > s3PartSize+s3PartSize/2 {
+		t.Fatalf("allocated %d MiB for %d MiB parts", alloc>>20, s3PartSize>>20)
 	}
 }

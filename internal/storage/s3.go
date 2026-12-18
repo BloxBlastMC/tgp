@@ -17,6 +17,7 @@ import (
 	"net/url"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -189,8 +190,9 @@ func s3Error(resp *http.Response) error {
 
 // Put uploads an object. Objects up to 5 GiB of known size go in one PUT;
 // bigger ones, and ones of unknown size that don't fit in one part, use a
-// multipart upload (S3 needs each request's length up front, so parts of
-// unknown size are buffered in memory one at a time).
+// multipart upload. S3 needs each request's length up front, so a body of
+// unknown size is read into one part-sized buffer, reused for every part:
+// such an upload holds exactly one part in memory.
 func (s *S3) Put(ctx context.Context, key string, r io.Reader, size int64) error {
 	obj, err := s.objectKey(key)
 	if err != nil {
@@ -200,15 +202,16 @@ func (s *S3) Put(ctx context.Context, key string, r io.Reader, size int64) error
 		return s.putObject(ctx, obj, io.LimitReader(r, size), size)
 	}
 	if size >= 0 {
-		return s.putMultipart(ctx, obj, io.LimitReader(r, size), size)
+		return s.putMultipart(ctx, obj, io.LimitReader(r, size), size, nil)
 	}
-	var first bytes.Buffer
-	if _, err := io.CopyN(&first, r, s.partSize); errors.Is(err, io.EOF) {
-		return s.putObject(ctx, obj, &first, int64(first.Len()))
+	buf := make([]byte, s.partSize)
+	n, err := io.ReadFull(r, buf)
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return s.putObject(ctx, obj, bytes.NewReader(buf[:n]), int64(n))
 	} else if err != nil {
 		return err
 	}
-	return s.putMultipart(ctx, obj, io.MultiReader(&first, r), -1)
+	return s.putMultipart(ctx, obj, r, -1, buf)
 }
 
 func (s *S3) putObject(ctx context.Context, obj string, r io.Reader, size int64) error {
@@ -232,9 +235,11 @@ type completePart struct {
 }
 
 // putMultipart uploads r (size bytes, or -1 if unknown) in parts. Parts of
-// a known size stream straight from r; others are buffered. On failure the
-// upload is aborted so its parts don't linger (and cost) in the bucket.
-func (s *S3) putMultipart(ctx context.Context, obj string, r io.Reader, size int64) (err error) {
+// a known size stream straight from r. For an unknown size, buf (partSize
+// bytes) already holds the first part and is reused to buffer each next
+// one. On failure the upload is aborted so its parts don't linger (and
+// cost) in the bucket.
+func (s *S3) putMultipart(ctx context.Context, obj string, r io.Reader, size int64, buf []byte) (err error) {
 	partSize := s.partSize
 	if size >= 0 {
 		partSize = max(partSize, (size+s3MaxParts-1)/s3MaxParts)
@@ -265,34 +270,49 @@ func (s *S3) putMultipart(ctx context.Context, obj string, r io.Reader, size int
 
 	var done completeUpload
 	var sent int64
-	var buf bytes.Buffer
 	for n := 1; ; n++ {
-		var body io.Reader
+		var body io.ReadCloser
 		var length int64
+		var closed chan struct{}
 		if size >= 0 {
 			length = min(partSize, size-sent)
 			if length == 0 && n > 1 {
 				break
 			}
-			body = io.LimitReader(r, length)
+			body = io.NopCloser(io.LimitReader(r, length))
 		} else {
-			buf.Reset()
-			if _, err := io.CopyN(&buf, r, partSize); err != nil && !errors.Is(err, io.EOF) {
-				return err
+			if n == 1 {
+				length = int64(len(buf)) // read by Put
+			} else {
+				m, err := io.ReadFull(r, buf)
+				if err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) {
+					return err
+				}
+				length = int64(m)
 			}
-			length = int64(buf.Len())
-			if length == 0 && n > 1 {
+			if length == 0 {
 				break
 			}
-			body = &buf
+			// The transport may still be reading a body after the
+			// response arrived; buf is reused only once it's closed.
+			closed = make(chan struct{})
+			body = &notifyCloser{Reader: bytes.NewReader(buf[:length]), closed: closed}
 		}
 		if n > s3MaxParts {
 			return fmt.Errorf("storage: s3: object larger than %d parts of %d MiB", s3MaxParts, partSize>>20)
 		}
 		q := url.Values{"partNumber": {fmt.Sprint(n)}, "uploadId": {id}}
-		resp, err := s.do(ctx, http.MethodPut, s.url(obj, q), io.NopCloser(body), length, unsignedPayload, nil)
+		resp, err := s.do(ctx, http.MethodPut, s.url(obj, q), body, length, unsignedPayload, nil)
 		if err != nil {
 			return err
+		}
+		if closed != nil {
+			select {
+			case <-closed:
+			case <-ctx.Done():
+				resp.Body.Close()
+				return ctx.Err()
+			}
 		}
 		_, _ = io.Copy(io.Discard, resp.Body)
 		resp.Body.Close()
@@ -331,6 +351,18 @@ func (s *S3) putMultipart(ctx context.Context, obj string, r io.Reader, size int
 	if res.XMLName.Local == "Error" {
 		return &S3Error{Status: resp.StatusCode, Code: res.Code, Message: res.Message}
 	}
+	return nil
+}
+
+// notifyCloser closes closed when it's closed.
+type notifyCloser struct {
+	io.Reader
+	once   sync.Once
+	closed chan struct{}
+}
+
+func (c *notifyCloser) Close() error {
+	c.once.Do(func() { close(c.closed) })
 	return nil
 }
 
