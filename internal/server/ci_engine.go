@@ -36,8 +36,13 @@ import (
 // group, and a new run may cancel older runs of other groups. The order,
 // everywhere, is:
 //
-//	assignment lock (assignJob only) → repository CI lock(s), ascending
-//	repo ID → workflow_runs rows → jobs rows → job_steps rows
+//	assignment lock (assignJob, DeleteRunner) → repository CI lock(s),
+//	ascending repo ID → then rows
+//
+// Row locks below the repository lock aren't taken in one fixed order (a
+// job's completion updates the job, then its run), which is safe because
+// every transaction that writes several of a repository's CI rows holds
+// its repository lock first.
 //
 // A transaction that touches several repositories (deleting a runner)
 // takes their locks in ascending ID order before anything else.
@@ -309,7 +314,19 @@ func (s *Server) completeJob(ctx context.Context, tx bun.IDB, j *model.Job, conc
 	if err := s.lockCIRepo(ctx, tx, j.RepoID); err != nil {
 		return err
 	}
+	// Callers decided from j as they read it, possibly before the lock: only
+	// complete the job if it's still in that state (same status and
+	// runner). Otherwise it was completed, requeued or handed to another
+	// runner meanwhile, and the decision no longer applies.
+	seenStatus, seenRunner := j.Status, j.RunnerID
 	now := s.now()
+	upd := tx.NewUpdate().Model(j).Column("status", "conclusion", "completed_at", "token_hash", "failure_reason", "outputs").
+		WherePK().Where("status = ?", seenStatus)
+	if seenRunner == nil {
+		upd = upd.Where("runner_id IS NULL")
+	} else {
+		upd = upd.Where("runner_id = ?", *seenRunner)
+	}
 	j.Status, j.Conclusion, j.CompletedAt, j.TokenHash = model.JobCompleted, conclusion, &now, nil
 	if reason != "" {
 		j.FailureReason = reason
@@ -317,13 +334,12 @@ func (s *Server) completeJob(ctx context.Context, tx bun.IDB, j *model.Job, conc
 	if outputs != nil {
 		j.Outputs = mustJSON(outputs)
 	}
-	res, err := tx.NewUpdate().Model(j).Column("status", "conclusion", "completed_at", "token_hash", "failure_reason", "outputs").
-		WherePK().Where("status <> ?", model.JobCompleted).Exec(ctx)
+	res, err := upd.Exec(ctx)
 	if err != nil {
 		return err
 	}
 	if n, _ := res.RowsAffected(); n == 0 {
-		return nil // completed concurrently
+		return nil // completed, requeued or reassigned concurrently
 	}
 	if err := finishSteps(ctx, tx, j, now); err != nil {
 		return err

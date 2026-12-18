@@ -372,7 +372,14 @@ func (s *Server) ciJanitor(ctx context.Context) error {
 			// Ask the runner to stop; it reports timed_out itself.
 			j.CancelRequested, j.CancelledAt = true, &now
 			j.FailureReason = fmt.Sprintf("The job exceeded its %d minute timeout", j.TimeoutMinutes)
-			if _, err := s.db.NewUpdate().Model(j).Column("cancel_requested", "cancelled_at", "failure_reason").WherePK().Exec(ctx); err != nil {
+			// Only if it's still this execution: not finished, requeued or
+			// reassigned since it was read.
+			q := s.db.NewUpdate().Model(j).Column("cancel_requested", "cancelled_at", "failure_reason").WherePK().
+				Where("status = ? AND NOT cancel_requested", model.JobInProgress)
+			if j.RunnerID != nil {
+				q = q.Where("runner_id = ?", *j.RunnerID)
+			}
+			if _, err := q.Exec(ctx); err != nil {
 				return err
 			}
 			continue

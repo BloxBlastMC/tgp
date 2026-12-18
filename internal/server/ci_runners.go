@@ -779,7 +779,15 @@ func (a *api) DeleteRunner(ctx context.Context, req apigen.DeleteRunnerRequestOb
 	if err != nil {
 		return nil, err
 	}
+	// Serialise with assignment (see assignJob): otherwise a job assigned to
+	// the runner after the select below would lose its runner to the
+	// delete and sit in progress until the janitor gives up on it.
+	s.ci.assignMu.Lock()
+	defer s.ci.assignMu.Unlock()
 	err = s.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+		if err := s.lockAssignment(ctx, tx); err != nil {
+			return err
+		}
 		var jobs []*model.Job
 		if err := tx.NewSelect().Model(&jobs).Where("runner_id = ? AND status = ?", rn.ID, model.JobInProgress).Scan(ctx); err != nil {
 			return err

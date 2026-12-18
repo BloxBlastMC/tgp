@@ -324,3 +324,59 @@ func TestCIArtifactQuotaConcurrentUploads(t *testing.T) {
 		t.Fatalf("over the quota: %d %s", r.status, r.body)
 	}
 }
+
+// completeJob acts on the job as its caller read it, possibly before the
+// lock: the janitor's stale-queue or lost-runner verdict must not kill a
+// job that was assigned or handed to another runner since.
+func TestCICompleteJobIgnoresStaleView(t *testing.T) {
+	p := newPREnv(t)
+	p.commit("main", ".tgp/workflows/ci.yml", quickWF, "CI")
+	ctx := t.Context()
+	load := func(id int64) *model.Job {
+		j := new(model.Job)
+		if err := p.db.NewSelect().Model(j).Where("id = ?", id).Scan(ctx); err != nil {
+			t.Fatal(err)
+		}
+		return j
+	}
+	var queued model.Job
+	if err := p.db.NewSelect().Model(&queued).Where("status = ?", model.JobQueued).Limit(1).Scan(ctx); err != nil {
+		t.Fatal(err)
+	}
+	staleQueued := queued // the janitor's view: queued for too long
+
+	r1 := p.registerRunner(p.admin, "r1", 1)
+	spec := r1.mustFetch()
+	if spec.ID != queued.ID {
+		t.Fatalf("fetched job %d, want %d", spec.ID, queued.ID)
+	}
+	complete := func(j *model.Job, conclusion string) {
+		t.Helper()
+		if err := p.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+			return p.srv.completeJob(ctx, tx, j, conclusion, "stale verdict", nil)
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	complete(&staleQueued, model.ConclusionCancelled)
+	if j := load(spec.ID); j.Status != model.JobInProgress {
+		t.Fatalf("a stale queued view cancelled the assigned job: %s %s", j.Status, j.FailureReason)
+	}
+
+	// The same job on another runner: r1's stale view mustn't fail it.
+	staleR1 := load(spec.ID)
+	r2 := p.registerRunner(p.admin, "r2", 1)
+	if _, err := p.db.NewUpdate().Model((*model.Job)(nil)).Set("runner_id = ?", r2.id).Where("id = ?", spec.ID).Exec(ctx); err != nil {
+		t.Fatal(err)
+	}
+	complete(staleR1, model.ConclusionFailure)
+	if j := load(spec.ID); j.Status != model.JobInProgress {
+		t.Fatalf("r1's stale view failed r2's job: %s %s", j.Status, j.FailureReason)
+	}
+
+	// A current view still completes it.
+	complete(load(spec.ID), model.ConclusionFailure)
+	if j := load(spec.ID); j.Status != model.JobCompleted {
+		t.Fatalf("current view: %s", j.Status)
+	}
+}
