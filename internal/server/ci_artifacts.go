@@ -130,19 +130,18 @@ func (s *Server) handleRunnerUploadArtifact(w http.ResponseWriter, r *http.Reque
 			if _, err := tx.NewDelete().Model((*model.Artifact)(nil)).Where("id = ?", old[0].ID).Exec(ctx); err != nil {
 				return err
 			}
+			if err := s.deleteBlobsLater(ctx, tx, old[0].BlobKey); err != nil {
+				return err
+			}
 		}
 		_, err := tx.NewInsert().Model(a).Exec(ctx)
 		return err
 	})
 	if err != nil {
+		// Nothing references the new blob: delete it at once.
 		_ = s.store.Delete(context.WithoutCancel(ctx), key)
 		apierr.Write(w, apierr.From(err))
 		return
-	}
-	for _, o := range old {
-		if err := s.store.Delete(ctx, o.BlobKey); err != nil {
-			s.log.Warn("delete replaced artifact blob", "key", o.BlobKey, "err", err)
-		}
 	}
 	w.WriteHeader(http.StatusCreated)
 	writeJSON(w, runnerapi.Artifact{ID: a.ID, Name: a.Name, Size: a.Size, SHA256: a.SHA256, Attempt: a.Attempt, JobName: a.JobName})
@@ -370,27 +369,23 @@ func (a *api) DeleteArtifact(ctx context.Context, req apigen.DeleteArtifactReque
 	return apigen.DeleteArtifact204Response{}, nil
 }
 
-// deleteArtifacts removes blobs, then rows. A blob that can't be deleted
-// keeps its row so the janitor retries.
+// deleteArtifacts deletes artifacts' rows and queues their blobs for
+// deletion after the grace period (see deleteBlobsLater).
 func (s *Server) deleteArtifacts(ctx context.Context, arts []*model.Artifact) error {
-	var ids []int64
-	var firstErr error
-	for _, a := range arts {
-		if err := s.store.Delete(ctx, a.BlobKey); err != nil {
-			s.log.Warn("delete artifact blob", "key", a.BlobKey, "err", err)
-			if firstErr == nil {
-				firstErr = err
-			}
-			continue
-		}
-		ids = append(ids, a.ID)
+	if len(arts) == 0 {
+		return nil
 	}
-	if len(ids) > 0 {
-		if _, err := s.db.NewDelete().Model((*model.Artifact)(nil)).Where("id IN (?)", bun.List(ids)).Exec(ctx); err != nil {
+	ids := make([]int64, len(arts))
+	keys := make([]string, len(arts))
+	for i, a := range arts {
+		ids[i], keys[i] = a.ID, a.BlobKey
+	}
+	return s.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+		if _, err := tx.NewDelete().Model((*model.Artifact)(nil)).Where("id IN (?)", bun.List(ids)).Exec(ctx); err != nil {
 			return err
 		}
-	}
-	return firstErr
+		return s.deleteBlobsLater(ctx, tx, keys...)
+	})
 }
 
 // expireArtifacts deletes artifacts past their expiry.

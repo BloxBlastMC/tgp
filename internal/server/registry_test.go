@@ -578,7 +578,8 @@ func TestRegistryUploadLimits(t *testing.T) {
 		t.Fatalf("too many uploads: %d %s", res.StatusCode, body)
 	}
 
-	// Deleting the repository deletes its uploads' parts.
+	// Deleting the repository deletes its uploads' parts, after the
+	// grace period.
 	repo, err := e.srv.repos.Get(ctx, e.db, "finance")
 	if err != nil {
 		t.Fatal(err)
@@ -591,6 +592,10 @@ func TestRegistryUploadLimits(t *testing.T) {
 	}
 	rc.Close()
 	e.admin.mustDo("DELETE", "/repos/finance", nil, 204)
+	if !blobExists(t, e.srv, key) {
+		t.Fatal("part deleted before the grace period")
+	}
+	purgeAfterGrace(t, e.srv)
 	if _, err := e.srv.store.Get(ctx, key); !errors.Is(err, storage.ErrNotFound) {
 		t.Fatalf("part survived the repository: %v", err)
 	}
@@ -728,9 +733,9 @@ func (e *regEnv) regBlobCopies(t *testing.T, digest string) []string {
 	return m
 }
 
-// The garbage collector deletes an orphan blob's row, then its stored
-// copy. An upload of the same blob in between stores it again; the
-// collector must not delete that copy.
+// The garbage collector deletes an orphan blob's row and queues its
+// stored copy for deletion. An upload of the same blob afterwards stores
+// it again; deleting the queued copy must not touch that one.
 func TestRegistryGCStoreRace(t *testing.T) {
 	e := newRegEnv(t)
 	tok := e.miaToken
@@ -764,8 +769,18 @@ func TestRegistryGCStoreRace(t *testing.T) {
 	if err := e.db.NewSelect().Model(b).Where("digest = ?", digest).Scan(ctx); err != nil {
 		t.Fatal(err)
 	}
+	if blobStorageKey(digest, b.Gen) == oldKey {
+		t.Fatalf("the blob was stored again under the collected key %s", oldKey)
+	}
+	if copies := e.regBlobCopies(t, digest); len(copies) != 2 {
+		t.Fatalf("stored copies before the grace period: %v", copies)
+	}
+	purgeAfterGrace(t, e.srv)
 	if copies := e.regBlobCopies(t, digest); len(copies) != 1 || copies[0] != blobStorageKey(digest, b.Gen) || copies[0] == oldKey {
 		t.Fatalf("stored copies %v, recorded %s, collected %s", copies, blobStorageKey(digest, b.Gen), oldKey)
+	}
+	if res, body := e.raw("GET", "/v2/bloxblast/game/app/blobs/"+digest, tok, nil, nil); res.StatusCode != 200 || !bytes.Equal(body, content) {
+		t.Fatalf("blob after the purge: %d %q", res.StatusCode, body)
 	}
 }
 
@@ -860,6 +875,10 @@ func TestRegistryIdleUploads(t *testing.T) {
 	if n, _ := e.db.NewSelect().Model((*model.RegistryUpload)(nil)).Where("id = ?", idA).Count(ctx); n != 0 {
 		t.Fatal("idle upload kept")
 	}
+	if !blobExists(t, e.srv, partA) {
+		t.Fatal("idle upload's part deleted before the grace period")
+	}
+	purgeAfterGrace(t, e.srv)
 	if _, err := e.srv.store.Get(ctx, partA); !errors.Is(err, storage.ErrNotFound) {
 		t.Fatalf("idle upload's part kept: %v", err)
 	}
@@ -897,7 +916,9 @@ func TestRegistryLinkLockOrder(t *testing.T) {
 }
 
 // Blobs stored before generations existed are read and collected under
-// the key derived from the digest alone.
+// the key derived from the digest alone. Pushed again before the queued
+// deletion runs, the blob gets a generation, so the deletion of the legacy
+// key leaves it alone.
 func TestRegistryLegacyBlobKey(t *testing.T) {
 	e := newRegEnv(t)
 	tok := e.miaToken
@@ -926,8 +947,22 @@ func TestRegistryLegacyBlobKey(t *testing.T) {
 	if err := e.srv.RunRegistryGC(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if copies := e.regBlobCopies(t, digest); len(copies) != 0 {
-		t.Fatalf("legacy blob not collected: %v", copies)
+	if ok, err := e.db.NewSelect().Model((*model.RegistryBlob)(nil)).Where("digest = ?", digest).Exists(ctx); err != nil || ok {
+		t.Fatalf("legacy blob row not collected: %v %v", ok, err)
+	}
+	if copies := e.regBlobCopies(t, digest); len(copies) != 1 || copies[0] != legacy {
+		t.Fatalf("legacy copy before the grace period: %v", copies)
+	}
+	e.regPushBlob(t, "bloxblast/game/app", tok, content)
+	purgeAfterGrace(t, e.srv)
+	if err := e.db.NewSelect().Model(b).Where("digest = ?", digest).Scan(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if copies := e.regBlobCopies(t, digest); b.Gen == "" || len(copies) != 1 || copies[0] != blobStorageKey(digest, b.Gen) {
+		t.Fatalf("copies after the purge: %v (recorded generation %q)", copies, b.Gen)
+	}
+	if res, body := e.raw("GET", "/v2/bloxblast/game/app/blobs/"+digest, tok, nil, nil); res.StatusCode != 200 || !bytes.Equal(body, content) {
+		t.Fatalf("blob pushed again: %d %q", res.StatusCode, body)
 	}
 }
 

@@ -348,8 +348,9 @@ const queueTimeout = 24 * time.Hour
 const cancelGrace = 2 * time.Minute
 
 // ciJanitor enforces time limits the runners can't: lost runners, jobs
-// past their timeout, runners that ignore cancellation, stale queues and
-// log retention. It's idempotent and safe to run on every server node.
+// past their timeout, runners that ignore cancellation, stale queues, log
+// and storage retention, and deletes stored blobs once due (purgeBlobs).
+// It's idempotent and safe to run on every server node.
 func (s *Server) ciJanitor(ctx context.Context) error {
 	cs, err := s.ciSettings(ctx)
 	if err != nil {
@@ -427,12 +428,16 @@ func (s *Server) ciJanitor(ctx context.Context) error {
 	if _, err := s.db.NewDelete().Model((*model.RunnerToken)(nil)).Where("expires_at < ? AND used_at IS NULL", now.Add(-24*time.Hour)).Exec(ctx); err != nil {
 		return err
 	}
-	// Storage retention: expired artifacts, unused caches, cache quotas.
-	// Blob deletes may be slow (S3), so this runs at most once a minute.
+	// Storage retention: blobs due for deletion, expired artifacts,
+	// unused caches, cache quotas. Blob deletes may be slow (S3), so this
+	// runs at most once a minute.
 	if last := s.ci.lastRetention.Load(); last != 0 && now.Sub(time.Unix(0, last)) < time.Minute {
 		return nil
 	}
 	s.ci.lastRetention.Store(now.UnixNano())
+	if _, err := s.purgeBlobs(ctx); err != nil {
+		return fmt.Errorf("blob deletions: %w", err)
+	}
 	if err := s.expireArtifacts(ctx); err != nil {
 		return fmt.Errorf("artifact retention: %w", err)
 	}

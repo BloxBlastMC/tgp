@@ -34,7 +34,12 @@ import (
 //	<step>\t<unix nanoseconds>\t<text>\n
 const maxLogLineBytes = 64 << 10
 
-func logChunkKey(jobID int64, seq int) string { return fmt.Sprintf("ci-logs/%d/%06d", jobID, seq) }
+// logPrefixRoot is the start of every log chunk's storage key.
+const logPrefixRoot = "ci-logs/"
+
+func logChunkKey(jobID int64, seq int) string {
+	return fmt.Sprintf(logPrefixRoot+"%d/%06d", jobID, seq)
+}
 
 // chunkBlobKey is where a stored chunk's lines are.
 func chunkBlobKey(c *model.JobLogChunk) string {
@@ -48,7 +53,7 @@ func chunkBlobKey(c *model.JobLogChunk) string {
 // the original finds its lines stored when it tries again.
 var errConcurrentLogUpload = apierr.New(http.StatusServiceUnavailable, apierr.CodeUnavailable, "concurrent log upload; retry")
 
-func logPrefix(jobID int64) string { return fmt.Sprintf("ci-logs/%d", jobID) }
+func logPrefix(jobID int64) string { return logPrefixRoot + strconv.FormatInt(jobID, 10) }
 
 func cleanLogText(s string) string {
 	s = strings.ReplaceAll(strings.ReplaceAll(s, "\r\n", "\n"), "\r", "")
@@ -140,6 +145,8 @@ func (s *Server) appendLogs(ctx context.Context, j *model.Job, req *runnerapi.Lo
 		return err
 	})
 	if err != nil {
+		// Nothing references the chunk (its key is this attempt's own):
+		// delete it at once.
 		_ = s.store.Delete(context.WithoutCancel(ctx), key)
 		return nil, err
 	}
@@ -225,14 +232,25 @@ func (s *Server) expireLogs(ctx context.Context, cutoff time.Time) error {
 		return err
 	}
 	for _, j := range jobs {
-		if err := s.store.DeletePrefix(ctx, logPrefix(j.ID)); err != nil {
-			return err
-		}
-		if _, err := s.db.NewDelete().Model((*model.JobLogChunk)(nil)).Where("job_id = ?", j.ID).Exec(ctx); err != nil {
-			return err
-		}
-		if _, err := s.db.NewUpdate().Model((*model.Job)(nil)).Set("logs_deleted = TRUE").
-			Where("id = ? OR reused_from_id = ?", j.ID, j.ID).Exec(ctx); err != nil {
+		// The job has completed, so nothing writes under its prefix
+		// again, and job IDs are never reused: the chunks' blobs (and
+		// any a failed upload left behind) are deleted after the grace
+		// period (see deletePrefixesLater).
+		err := s.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+			res, err := tx.NewUpdate().Model((*model.Job)(nil)).Set("logs_deleted = TRUE").
+				Where("(id = ? OR reused_from_id = ?) AND NOT logs_deleted", j.ID, j.ID).Exec(ctx)
+			if err != nil {
+				return err
+			}
+			if n, _ := res.RowsAffected(); n == 0 {
+				return nil // expired concurrently (another server node)
+			}
+			if _, err := tx.NewDelete().Model((*model.JobLogChunk)(nil)).Where("job_id = ?", j.ID).Exec(ctx); err != nil {
+				return err
+			}
+			return s.deletePrefixesLater(ctx, tx, logPrefix(j.ID))
+		})
+		if err != nil {
 			return err
 		}
 	}

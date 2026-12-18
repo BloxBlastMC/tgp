@@ -91,7 +91,10 @@ Garbage collection runs with the CI janitor, at most once a minute:
 4. blobs an image holds but none of its versions uses (an abandoned push, a
    deleted version) are released a day after they were last pushed or
    used, or after their version was deleted;
-5. blobs no image holds any more are deleted from storage after an hour;
+5. blobs no image holds any more are deleted after an hour (their stored
+   copies, and the parts of finished or discarded uploads, are removed from
+   storage a day later, so backups taken meanwhile stay complete; see
+   [backup.md](backup.md));
 6. images left with nothing in them disappear.
 
 The grace periods keep a push in progress (layers first, manifest last)

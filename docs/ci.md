@@ -165,6 +165,10 @@ no limit.
 | `cache_retention_days` | 7 | Caches nobody restored for this long are deleted. |
 | `release_asset_max_mb` | 2048 | Largest file that can be attached to a release. |
 
+Deleted or expired logs, artifacts and caches stop counting against these
+limits at once; their files are removed from storage a day later, so a
+backup running meanwhile still has them (see [backup.md](backup.md)).
+
 Host jobs use the same CPU, memory, process and timeout settings, enforced
 with systemd scopes where available (see
 [Runners for host jobs](#runners-for-host-jobs)).

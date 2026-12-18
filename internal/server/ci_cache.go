@@ -192,6 +192,7 @@ func (s *Server) handleRunnerCacheUpload(w http.ResponseWriter, r *http.Request)
 	now := s.now()
 	e := &model.CacheEntry{RepoID: j.RepoID, Ref: ref, Key: key, Version: version, Size: size, BlobKey: blob, CreatedAt: now, LastUsedAt: now}
 	if _, err := s.db.NewInsert().Model(e).Exec(ctx); err != nil {
+		// Nothing references the blob: delete it at once.
 		_ = s.store.Delete(context.WithoutCancel(ctx), blob)
 		if ok, _ := s.db.NewSelect().Model((*model.CacheEntry)(nil)).
 			Where("repo_id = ? AND ref = ? AND key = ? AND version = ?", j.RepoID, ref, key, version).Exists(ctx); ok {
@@ -230,24 +231,23 @@ func (s *Server) enforceCacheQuota(ctx context.Context, repoID, quota, keep int6
 	return s.deleteCacheEntries(ctx, evict)
 }
 
+// deleteCacheEntries deletes cache entries' rows and queues their blobs
+// for deletion after the grace period (see deleteBlobsLater).
 func (s *Server) deleteCacheEntries(ctx context.Context, entries []*model.CacheEntry) error {
-	var ids []int64
-	var firstErr error
-	for _, e := range entries {
-		if err := s.store.Delete(ctx, e.BlobKey); err != nil {
-			if firstErr == nil {
-				firstErr = err
-			}
-			continue
-		}
-		ids = append(ids, e.ID)
+	if len(entries) == 0 {
+		return nil
 	}
-	if len(ids) > 0 {
-		if _, err := s.db.NewDelete().Model((*model.CacheEntry)(nil)).Where("id IN (?)", bun.List(ids)).Exec(ctx); err != nil {
+	ids := make([]int64, len(entries))
+	keys := make([]string, len(entries))
+	for i, e := range entries {
+		ids[i], keys[i] = e.ID, e.BlobKey
+	}
+	return s.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+		if _, err := tx.NewDelete().Model((*model.CacheEntry)(nil)).Where("id IN (?)", bun.List(ids)).Exec(ctx); err != nil {
 			return err
 		}
-	}
-	return firstErr
+		return s.deleteBlobsLater(ctx, tx, keys...)
+	})
 }
 
 // expireCaches deletes caches unused for the retention period and

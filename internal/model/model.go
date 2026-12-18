@@ -723,3 +723,16 @@ type RegistryUpload struct {
 	CreatedAt time.Time `bun:"created_at"`
 	UpdatedAt time.Time `bun:"updated_at"`
 }
+
+// BlobDeletion is a stored object (or, with Prefix, every object under
+// Key + "/") to delete once DueAt has passed. Objects are deleted a grace
+// period after the rows referencing them, so a backup copying blob storage
+// after dumping the database still finds every object the dump refers to.
+type BlobDeletion struct {
+	bun.BaseModel `bun:"table:blob_deletions,alias:bd"`
+
+	ID     int64     `bun:"id,pk,autoincrement"`
+	Key    string    `bun:"key"`
+	Prefix bool      `bun:"prefix"`
+	DueAt  time.Time `bun:"due_at"`
+}

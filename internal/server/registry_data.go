@@ -268,25 +268,35 @@ func (s *Server) registryGC(ctx context.Context) error {
 		return fmt.Errorf("orphan blobs: %w", err)
 	}
 	for _, b := range orphans {
-		// The row goes first, in one conditional statement that re-checks
-		// nothing links or references the blob, and the stored copy only
-		// after it's committed. An upload of the same blob links it and
-		// then checks the row is still there, storing it again if not; a
-		// manifest push requires the row. A blob stored again gets a new
-		// generation, so its key is never the one deleted here.
-		res, err := s.db.NewDelete().Model((*model.RegistryBlob)(nil)).Where("digest = ? AND gen = ?", b.Digest, b.Gen).
-			Where("NOT EXISTS (SELECT 1 FROM registry_image_blobs ib WHERE ib.digest = rb.digest)").
-			Where("NOT EXISTS (SELECT 1 FROM registry_manifest_refs r WHERE r.digest = rb.digest)").Exec(ctx)
+		// The row goes in one conditional statement that re-checks
+		// nothing links or references the blob, and the stored copy is
+		// queued for deletion in the same transaction (deleted after the
+		// grace period; see deleteBlobsLater). An upload of the same blob
+		// links it and then checks the row is still there, storing it
+		// again if not; a manifest push requires the row. A blob stored
+		// again gets a new generation, so its key is never the one queued
+		// here (blobs from before generations have the digest's key, which
+		// is never written again either).
+		key := blobStorageKey(b.Digest, b.Gen)
+		removed := false
+		err := s.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+			res, err := tx.NewDelete().Model((*model.RegistryBlob)(nil)).Where("digest = ? AND gen = ?", b.Digest, b.Gen).
+				Where("NOT EXISTS (SELECT 1 FROM registry_image_blobs ib WHERE ib.digest = rb.digest)").
+				Where("NOT EXISTS (SELECT 1 FROM registry_manifest_refs r WHERE r.digest = rb.digest)").Exec(ctx)
+			if err != nil {
+				return err
+			}
+			if n, _ := res.RowsAffected(); n == 0 {
+				return nil
+			}
+			removed = true
+			return s.deleteBlobsLater(ctx, tx, key)
+		})
 		if err != nil {
 			return err
 		}
-		if n, _ := res.RowsAffected(); n == 0 {
-			continue
-		}
-		key := blobStorageKey(b.Digest, b.Gen)
-		s.regHook("gc-blob-unrecorded", b.Digest, key)
-		if err := s.store.Delete(ctx, key); err != nil {
-			s.log.Warn("registry: delete blob", "digest", b.Digest, "err", err)
+		if removed {
+			s.regHook("gc-blob-unrecorded", b.Digest, key)
 		}
 	}
 	// 6. Images left empty.
