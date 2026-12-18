@@ -377,6 +377,10 @@ func TestCIJanitor(t *testing.T) {
 		rn.complete(j.ID, "success", nil)
 		j = rn.mustFetch()
 	}
+	// It had started: it logged a line.
+	if res := rn.post(fmt.Sprintf("/jobs/%d/logs", j.ID), runnerapi.LogRequest{First: 1, Lines: []runnerapi.LogLine{{Text: "setting up"}}}); res.status != 200 {
+		t.Fatalf("log: %d %s", res.status, res.body)
+	}
 	clock = clock.Add(time.Minute)
 	if hb := rn.heartbeat(999); len(hb.Unknown) != 1 || hb.Unknown[0] != 999 {
 		t.Fatalf("unknown: %+v", hb)
@@ -386,6 +390,27 @@ func TestCIJanitor(t *testing.T) {
 	if job.Conclusion == nil || !strings.Contains(*job.FailureReason, "lost the job") {
 		t.Fatalf("restarted runner: %+v", job)
 	}
+
+	// A job the runner never logged anything for most likely never reached
+	// it (a lost fetch response): it is queued again, not failed.
+	p.commit("main", "z", "2", "Once more")
+	j = rn.mustFetch()
+	for j.JobKey != "lost" {
+		rn.complete(j.ID, "success", nil)
+		j = rn.mustFetch()
+	}
+	clock = clock.Add(time.Minute)
+	rn.heartbeat()
+	var requeued apigen.Job
+	p.admin.mustDo("GET", "/repos/game/jobs/"+itoa(j.ID), nil, 200).decode(t, &requeued)
+	if requeued.Status != "queued" || requeued.Conclusion != nil {
+		t.Fatalf("never-started job: status %s conclusion %v", requeued.Status, requeued.Conclusion)
+	}
+	again := rn.mustFetch()
+	if again.ID != j.ID || again.Git.Token == j.Git.Token {
+		t.Fatalf("requeued job not reassigned with a fresh token: %d vs %d", again.ID, j.ID)
+	}
+	rn.complete(again.ID, "success", nil)
 }
 
 func TestCINeedsOutputsFailFastAndRerun(t *testing.T) {

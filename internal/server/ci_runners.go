@@ -276,6 +276,14 @@ func (s *Server) handleRunnerHeartbeat(w http.ResponseWriter, r *http.Request) {
 			// The runner no longer has this job (restarted or crashed).
 			job := j
 			if err := s.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+				if job.LogLines == 0 && !job.CancelRequested {
+					// Nothing ran: the runner never logged a line, so most
+					// likely it never received the job (the fetch response
+					// was lost). Queue it again rather than fail it.
+					if ok, err := requeueJob(ctx, tx, job, rn.ID); err != nil || ok {
+						return err
+					}
+				}
 				return s.completeJob(ctx, tx, job, model.ConclusionFailure, "The runner lost the job (it restarted or crashed)", nil)
 			}); err != nil {
 				apierr.Write(w, apierr.From(err))
@@ -661,4 +669,22 @@ func (a *api) CreateRunnerToken(ctx context.Context, req apigen.CreateRunnerToke
 	}
 	cmd := fmt.Sprintf("tgp-runner register --url %s --token %s --name \"$(hostname)\"", base, token)
 	return apigen.CreateRunnerToken201JSONResponse{Token: token, ExpiresAt: rt.ExpiresAt, Command: cmd}, nil
+}
+
+// requeueJob puts a job a runner never started back in the queue, with a
+// fresh token on its next assignment. It reports false if the job changed
+// meanwhile (finished, cancelled, or moved to another runner).
+func requeueJob(ctx context.Context, tx bun.IDB, j *model.Job, runnerID int64) (bool, error) {
+	res, err := tx.NewUpdate().Model((*model.Job)(nil)).
+		Set("status = ?, runner_id = NULL, started_at = NULL, heartbeat_at = NULL, token_hash = NULL", model.JobQueued).
+		Where("id = ? AND status = ? AND runner_id = ? AND log_lines = 0", j.ID, model.JobInProgress, runnerID).Exec(ctx)
+	if err != nil {
+		return false, err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return false, nil
+	}
+	_, err = tx.NewUpdate().Model((*model.JobStep)(nil)).Set("status = ?, started_at = NULL", model.JobPending).
+		Where("job_id = ? AND number = 0", j.ID).Exec(ctx)
+	return err == nil, err
 }
