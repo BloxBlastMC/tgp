@@ -109,7 +109,7 @@ written anywhere.
 | `tgp package list` / `versions NAME` / `delete NAME:TAG\|NAME@DIGEST [--yes]` | Container images, their versions and tags; delete a tag or a version (see [registry.md](registry.md)) |
 | `tgp admin registry view\|set KEY=VALUE...` | Registry quota and retention (admins) |
 | `tgp secret list\|set NAME [-b value\|stdin]\|delete NAME [--org]` | CI secrets (values are never shown) |
-| `tgp artifact list [--run N] [-n name]` / `download [RUN] [-n name] [-D dir]` / `delete ID` | CI artifacts: download unpacks the zips |
+| `tgp artifact list [--run N] [-n name]` / `download [RUN] [-n name] [-D dir] [--clobber]` / `delete ID` | CI artifacts: download unpacks the zips (see below) |
 | `tgp cache list [-k prefix] [--ref r] [-S size]` / `delete ID\|--key k\|--all` | CI caches and the repository's usage |
 | `tgp release list\|view [TAG]` | Releases (view defaults to the latest) |
 | `tgp release create TAG [FILE[#label]...] [-t title] [-n notes\|-F file] [--target branch] [-d] [-p]` | Create a release, tagging `--target` if the tag is new, and upload files |
@@ -136,6 +136,17 @@ left out, it's the pull request for the current git branch.
 `tgp pr checks --required` counts only the required checks (and required
 checks that haven't reported yet): the state, the exit status and `--watch`
 ignore the other checks.
+
+`tgp artifact download` unpacks into `-D` (default: the current directory).
+Artifacts are built by CI, which runs code from pull requests, so: existing
+files are left alone and the download fails unless `--clobber` is given
+(a symlink is replaced, never written through); entries inside a `.git`
+directory are refused; and unpacked files get mode 0644, so `chmod +x`
+binaries you mean to run.
+
+Transfers (release and artifact downloads, release uploads) have no overall
+time limit, but fail when the server doesn't start answering within a
+minute or no data moves for two minutes.
 
 Run `tgp <command> --help` for flags and examples. CI is described in
 [ci.md](ci.md). Releases are described in
