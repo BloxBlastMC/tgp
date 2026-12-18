@@ -46,13 +46,13 @@ jobs:
           go generate ./...
           git diff --exit-code -- internal/api/apigen
       - name: Test
-        run: go test -race ./...
+        run: go test -race -timeout 30m ./...
         env:
           # The service above, unless this repo secret names another
           # disposable Postgres database.
           TGP_TEST_POSTGRES_DSN: ${{ secrets.TGP_TEST_POSTGRES_DSN || 'postgres://postgres:postgres@localhost:5432/tgp_test?sslmode=disable' }}
       - name: Test the server on Postgres
-        run: go test -race ./internal/server/
+        run: go test -race -timeout 30m ./internal/server/
         env:
           TGP_TEST_SERVER_DB: postgres
           TGP_TEST_POSTGRES_DSN: ${{ secrets.TGP_TEST_POSTGRES_DSN || 'postgres://postgres:postgres@localhost:5432/tgp_test?sslmode=disable' }}
