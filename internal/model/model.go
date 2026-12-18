@@ -481,11 +481,14 @@ type JobStep struct {
 type JobLogChunk struct {
 	bun.BaseModel `bun:"table:job_log_chunks,alias:lc"`
 
-	JobID     int64     `bun:"job_id,pk"`
-	Seq       int       `bun:"seq,pk"`
-	FirstLine int64     `bun:"first_line"`
-	LineCount int       `bun:"line_count"`
-	Bytes     int64     `bun:"bytes"`
+	JobID     int64 `bun:"job_id,pk"`
+	Seq       int   `bun:"seq,pk"`
+	FirstLine int64 `bun:"first_line"`
+	LineCount int   `bun:"line_count"`
+	Bytes     int64 `bun:"bytes"`
+	// BlobKey is the chunk's storage key; empty for chunks stored before
+	// keys were recorded, whose key is derived from job and seq.
+	BlobKey   string    `bun:"blob_key"`
 	CreatedAt time.Time `bun:"created_at"`
 }
 

@@ -3,7 +3,9 @@ package server
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -13,7 +15,9 @@ import (
 	"time"
 
 	"git.taile67276.ts.net/BloxBlast/tgp/internal/api/apigen"
+	"git.taile67276.ts.net/BloxBlast/tgp/internal/apierr"
 	"git.taile67276.ts.net/BloxBlast/tgp/internal/ci/runnerapi"
+	"git.taile67276.ts.net/BloxBlast/tgp/internal/model"
 )
 
 func init() { fetchWait = 200 * time.Millisecond }
@@ -785,5 +789,43 @@ func TestRunnerRegistrationTokenSingleUse(t *testing.T) {
 	p.admin.mustDo("GET", "/admin/runners", nil, 200).decode(t, &list)
 	if ok != 1 || len(list.Runners) != 1 {
 		t.Fatalf("%d registrations succeeded, %d runners exist; want 1", ok, len(list.Runners))
+	}
+}
+
+// A runner's retry can race the original upload of the same lines. The
+// loser must get a retryable error and leave the winner's chunk intact.
+func TestCILogUploadRace(t *testing.T) {
+	p := newPREnv(t)
+	p.commit("main", ".tgp/workflows/ci.yml", quickWF, "CI")
+	rn := p.registerRunner(p.admin, "r1", 1)
+	spec := rn.mustFetch()
+	ctx := context.Background()
+	load := func() *model.Job {
+		j := new(model.Job)
+		if err := p.db.NewSelect().Model(j).Where("id = ?", spec.ID).Scan(ctx); err != nil {
+			t.Fatal(err)
+		}
+		return j
+	}
+	// Both requests load the job before either stores its lines.
+	a, b := load(), load()
+	req := &runnerapi.LogRequest{First: 1, Lines: []runnerapi.LogLine{{Step: 0, T: time.Now(), Text: "hello"}}}
+	if _, err := p.srv.appendLogs(ctx, a, req); err != nil {
+		t.Fatal(err)
+	}
+	_, err := p.srv.appendLogs(ctx, b, req)
+	var ae *apierr.Error
+	if !errors.As(err, &ae) || ae.Status != http.StatusServiceUnavailable {
+		t.Fatalf("losing upload: %v, want a retryable 503", err)
+	}
+	// The retry, with a fresh view of the job, sees its lines are stored.
+	resp, err := p.srv.appendLogs(ctx, load(), req)
+	if err != nil || resp.Next != 2 {
+		t.Fatalf("retry: %+v %v", resp, err)
+	}
+	var logs apigen.JobLogs
+	p.tom.mustDo("GET", fmt.Sprintf("/repos/game/jobs/%d/logs", spec.ID), nil, 200).decode(t, &logs)
+	if len(logs.Lines) != 1 || logs.Lines[0].Text != "hello" {
+		t.Fatalf("stored logs after the race: %+v", logs.Lines)
 	}
 }
