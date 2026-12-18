@@ -35,14 +35,16 @@ password; until then every API call except session, logout and change-password
 fails with `password_change_required`. They're then offered 2FA setup.
 
 Admins can issue a new temporary password at any time (Reset password). This
-signs the user out everywhere.
+signs the user out everywhere and revokes their personal access tokens. A
+session opened with a temporary password ends when that password expires.
 
 ## Two-factor authentication
 
 TOTP (RFC 6238, 6 digits, 30 seconds, SHA-1: works with every authenticator
 app). Enrolling shows a QR code and the secret; it activates only after a
 valid code is entered. Ten single-use **recovery codes** are shown once.
-Each TOTP code works only once. Admins can turn off a user's 2FA if they lose
+Each TOTP code works only once. Enrolling needs a signed-in web session (not
+an access token). Admins can turn off a user's 2FA if they lose
 their device. Secrets are stored encrypted with the server master key.
 
 ## Sessions
@@ -66,14 +68,18 @@ once, stored as a SHA-256 hash. Send as `Authorization: Bearer <token>` (or
 | `write` | Everything else a user can do (implies `read`)             |
 | `admin` | Admin endpoints (admins only)                              |
 
-A token can never create a token with scopes it doesn't have. Disabling a
-user stops their tokens immediately.
+A token can never create a token with scopes it doesn't have, or one that
+expires later than itself. Disabling a user stops their tokens immediately;
+an admin password reset deletes them.
 
 ## Login protection
 
-Failed logins are limited per username (10 per 15 minutes) and per client IP
-(50 per 15 minutes); over the limit the API returns `rate_limited` with
-`retry_after_seconds`. Limits are per server process. Unknown usernames take
+Failed logins are limited per account and per name typed (10 per 15
+minutes each) and per client IP (50 per 15 minutes); over the limit the API
+returns `rate_limited` with `retry_after_seconds`. Attempts still being
+checked count against the limit, so concurrent guesses can't get past it,
+and password checks run a few at a time so a flood of logins can't exhaust
+memory. Limits are per server process. Unknown usernames take
 as long to reject as wrong passwords. Passwords are hashed with argon2id.
 
 ## Audit log

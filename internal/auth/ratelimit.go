@@ -40,6 +40,37 @@ func (l *FailureLimiter) Blocked(key string) (bool, time.Time) {
 	return e.count >= l.limit, e.reset
 }
 
+// Attempt reserves one attempt for key before the (slow) credential check
+// runs, so a burst of concurrent requests can't all pass a Blocked check
+// before any of them records a failure. It returns false, and when key
+// unblocks, if key is at the limit. A reserved attempt counts as a failure
+// unless Release (or Reset) is called once the attempt turns out fine.
+func (l *FailureLimiter) Attempt(key string) (bool, time.Time) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	now := l.now()
+	l.sweep(now)
+	e, ok := l.entries[key]
+	if !ok || now.After(e.reset) {
+		e = &failureEntry{reset: now.Add(l.window)}
+		l.entries[key] = e
+	}
+	if e.count >= l.limit {
+		return false, e.reset
+	}
+	e.count++
+	return true, time.Time{}
+}
+
+// Release gives back an attempt reserved with Attempt that did not fail.
+func (l *FailureLimiter) Release(key string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if e, ok := l.entries[key]; ok && e.count > 0 {
+		e.count--
+	}
+}
+
 // Fail records a failure for key.
 func (l *FailureLimiter) Fail(key string) {
 	l.mu.Lock()

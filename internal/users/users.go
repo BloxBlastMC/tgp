@@ -164,7 +164,9 @@ func EnsureEmailFree(ctx context.Context, db bun.IDB, email string, exceptID int
 }
 
 // ResetTempPassword gives u a new temporary password, forces a change at
-// next login and signs them out everywhere.
+// next login, signs them out everywhere and revokes their personal access
+// tokens (a reset is how an admin recovers a compromised account, so
+// nothing an attacker may hold can keep working afterwards).
 func ResetTempPassword(ctx context.Context, db bun.IDB, u *model.User) (string, error) {
 	pw := auth.NewTempPassword()
 	hash, err := auth.HashPassword(pw)
@@ -181,6 +183,9 @@ func ResetTempPassword(ctx context.Context, db bun.IDB, u *model.User) (string, 
 		return "", err
 	}
 	if _, err := db.NewDelete().Model((*model.Session)(nil)).Where("user_id = ?", u.ID).Exec(ctx); err != nil {
+		return "", err
+	}
+	if _, err := db.NewDelete().Model((*model.AccessToken)(nil)).Where("user_id = ?", u.ID).Exec(ctx); err != nil {
 		return "", err
 	}
 	return pw, nil

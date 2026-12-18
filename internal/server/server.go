@@ -41,6 +41,8 @@ type Server struct {
 	// Login rate limits: per username and per client IP.
 	userLimiter *auth.FailureLimiter
 	ipLimiter   *auth.FailureLimiter
+	// pwSem caps concurrent argon2id password checks (~19 MiB each).
+	pwSem chan struct{}
 
 	// setupDone caches setup completion; it never reverts once true.
 	setupDone atomic.Bool
@@ -104,6 +106,7 @@ func New(o Options) *Server {
 		box:         o.Box,
 		userLimiter: auth.NewFailureLimiter(10, 15*time.Minute),
 		ipLimiter:   auth.NewFailureLimiter(50, 15*time.Minute),
+		pwSem:       make(chan struct{}, max(4, runtime.NumCPU())),
 		git:         o.Git,
 		hooksDir:    o.HooksDir,
 		hookSecret:  auth.RandomToken(32),

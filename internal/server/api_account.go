@@ -16,9 +16,17 @@ import (
 
 const recoveryCodeCount = 10
 
+// errTOTPSessionOnly: enrolling 2FA needs a signed-in browser session, so a
+// leaked token can't lock its owner out by enabling 2FA on their account.
+var errTOTPSessionOnly = apierr.Forbidden("two-factor authentication can only be set up from a signed-in web session")
+
 func (a *api) StartTotpSetup(ctx context.Context, _ apigen.StartTotpSetupRequestObject) (apigen.StartTotpSetupResponseObject, error) {
 	s := a.s
-	u := mustPrincipal(ctx).User
+	p := mustPrincipal(ctx)
+	if p.Method != MethodSession {
+		return nil, errTOTPSessionOnly
+	}
+	u := p.User
 	if u.TOTPEnabled {
 		return nil, apierr.Conflict("two-factor authentication is already enabled; disable it first to re-enroll")
 	}
@@ -40,7 +48,11 @@ func (a *api) StartTotpSetup(ctx context.Context, _ apigen.StartTotpSetupRequest
 func (a *api) EnableTotp(ctx context.Context, req apigen.EnableTotpRequestObject) (apigen.EnableTotpResponseObject, error) {
 	s := a.s
 	_, r := httpFrom(ctx)
-	u := mustPrincipal(ctx).User
+	p := mustPrincipal(ctx)
+	if p.Method != MethodSession {
+		return nil, errTOTPSessionOnly
+	}
+	u := p.User
 	if req.Body == nil {
 		return nil, apierr.BadRequest("missing request body")
 	}
@@ -117,7 +129,7 @@ func (a *api) DisableTotp(ctx context.Context, req apigen.DisableTotpRequestObje
 	if req.Body == nil {
 		return nil, apierr.BadRequest("missing request body")
 	}
-	if err := s.requirePassword(u, req.Body.Password); err != nil {
+	if err := s.requirePassword(ctx, u, req.Body.Password); err != nil {
 		return nil, err
 	}
 	if !u.TOTPEnabled {
@@ -142,7 +154,7 @@ func (a *api) RegenerateRecoveryCodes(ctx context.Context, req apigen.Regenerate
 	if req.Body == nil {
 		return nil, apierr.BadRequest("missing request body")
 	}
-	if err := s.requirePassword(u, req.Body.Password); err != nil {
+	if err := s.requirePassword(ctx, u, req.Body.Password); err != nil {
 		return nil, err
 	}
 	if !u.TOTPEnabled {
@@ -247,6 +259,14 @@ func (a *api) CreateToken(ctx context.Context, req apigen.CreateTokenRequestObje
 		}
 		exp := now.Add(time.Duration(d) * 24 * time.Hour)
 		tok.ExpiresAt = &exp
+	}
+	// Nor one that outlives itself: a token with an expiry can only create
+	// tokens that expire no later.
+	if p.Method == MethodToken && p.Token != nil && p.Token.ExpiresAt != nil {
+		if tok.ExpiresAt == nil || tok.ExpiresAt.After(*p.Token.ExpiresAt) {
+			return nil, apierr.Forbidden("the token you're using expires %s, so it can only create tokens that expire by then",
+				p.Token.ExpiresAt.UTC().Format(time.RFC3339))
+		}
 	}
 	if _, err := s.db.NewInsert().Model(tok).Exec(ctx); err != nil {
 		return nil, err
