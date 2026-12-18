@@ -706,6 +706,7 @@ type RegistryUpload struct {
 	ImageID   int64     `bun:"image_id"`
 	Size      int64     `bun:"size"`
 	Parts     int       `bun:"parts"`
+	PartIDs   string    `bun:"part_ids"` // each part's random storage-key suffix, comma separated
 	HashState []byte    `bun:"hash_state"`
 	CreatedAt time.Time `bun:"created_at"`
 	UpdatedAt time.Time `bun:"updated_at"`

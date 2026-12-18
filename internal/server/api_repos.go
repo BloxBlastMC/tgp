@@ -229,8 +229,9 @@ func (a *api) DeleteRepo(ctx context.Context, req apigen.DeleteRepoRequestObject
 			s.log.Warn("delete CI logs", "job", id, "err", err)
 		}
 	}
-	// Artifacts, caches and release assets are stored under the repo's ID.
-	for _, prefix := range []string{"artifacts", "caches", "releases"} {
+	// Artifacts, caches, release assets and registry uploads in progress
+	// are stored under the repo's ID.
+	for _, prefix := range []string{"artifacts", "caches", "releases", "registry/uploads"} {
 		if err := s.store.DeletePrefix(ctx, prefix+"/"+strconv.FormatInt(repo.ID, 10)); err != nil {
 			s.log.Warn("delete repository blobs", "prefix", prefix, "repo", repo.ID, "err", err)
 		}

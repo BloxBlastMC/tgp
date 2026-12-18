@@ -16,6 +16,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/uptrace/bun"
 
@@ -58,10 +59,34 @@ func blobStorageKey(digest string) string {
 	return "registry/blobs/sha256/" + strings.TrimPrefix(digest, "sha256:")
 }
 
-// uploadPartKey is where part n of an upload lives; parts sit under the
+// maxOpenUploads caps the blob uploads in progress per repository.
+const maxOpenUploads = 32
+
+// uploadPrefix is where an upload's parts live; parts sit under the
 // repository's ID so deleting the repository removes them.
-func uploadPartKey(repoID int64, id string, n int) string {
-	return fmt.Sprintf("registry/uploads/%d/%s/%d", repoID, id, n)
+func uploadPrefix(repoID int64, id string) string {
+	return fmt.Sprintf("registry/uploads/%d/%s", repoID, id)
+}
+
+// uploadPartKey is where part n of an upload lives. suffix is the part's
+// random ID (see regPartIDs); parts written before part IDs existed have
+// none.
+func uploadPartKey(repoID int64, id string, n int, suffix string) string {
+	if suffix == "" {
+		return fmt.Sprintf("%s/%d", uploadPrefix(repoID, id), n)
+	}
+	return fmt.Sprintf("%s/%d-%s", uploadPrefix(repoID, id), n, suffix)
+}
+
+// regPartIDs returns the random ID of each of up's parts. Every chunk is
+// written under a fresh key, so two requests appending the same part
+// never share (or delete) each other's data; the row records the winner.
+func regPartIDs(up *model.RegistryUpload) []string {
+	ids := make([]string, up.Parts)
+	if up.PartIDs != "" {
+		copy(ids, strings.Split(up.PartIDs, ","))
+	}
+	return ids
 }
 
 // regTarget is the repository and image a request names.
@@ -375,17 +400,26 @@ func (s *Server) regLinkBlob(ctx context.Context, t *regTarget, img *model.Regis
 	if err != nil {
 		return regInternal(s, "check blob", err)
 	}
-	if linked {
-		return nil
+	if !linked {
+		if rerr := s.regCheckQuota(ctx, t.repo, digest, size); rerr != nil {
+			return rerr
+		}
 	}
-	if rerr := s.regCheckQuota(ctx, t.repo, digest, size); rerr != nil {
-		return rerr
-	}
-	link := &model.RegistryImageBlob{ImageID: img.ID, Digest: digest, CreatedAt: s.now()}
-	if _, err := s.db.NewInsert().Model(link).On("CONFLICT (image_id, digest) DO NOTHING").Exec(ctx); err != nil {
+	if err := s.regUpsertLink(ctx, img.ID, digest); err != nil {
 		return regInternal(s, "link blob", err)
 	}
 	return nil
+}
+
+// regUpsertLink links digest to an image, or refreshes the link's
+// created_at if it exists: the garbage collector drops links no manifest
+// uses a day after created_at, so a link being (re)used by a push in
+// progress must restart that grace period.
+func (s *Server) regUpsertLink(ctx context.Context, imageID int64, digest string) error {
+	link := &model.RegistryImageBlob{ImageID: imageID, Digest: digest, CreatedAt: s.now()}
+	_, err := s.db.NewInsert().Model(link).On("CONFLICT (image_id, digest) DO UPDATE").
+		Set("created_at = EXCLUDED.created_at").Exec(ctx)
+	return err
 }
 
 // regCheckQuota fails if adding a blob of size would take the repository
@@ -456,6 +490,18 @@ func (s *Server) regRepoUsage(ctx context.Context, repoID int64) (int64, error) 
 	return used.Int64, err
 }
 
+// regOpenUploads counts a repository's uploads in progress and the bytes
+// they hold.
+func (s *Server) regOpenUploads(ctx context.Context, repoID int64) (int, int64, error) {
+	var row struct {
+		N     int           `bun:"n"`
+		Bytes sql.NullInt64 `bun:"bytes"`
+	}
+	err := s.db.NewSelect().TableExpr("registry_uploads AS ru").Join("JOIN registry_images AS ri ON ri.id = ru.image_id").
+		ColumnExpr("COUNT(*) AS n, SUM(ru.size) AS bytes").Where("ri.repo_id = ?", repoID).Scan(ctx, &row)
+	return row.N, row.Bytes.Int64, err
+}
+
 // ---- uploads ----
 
 func (s *Server) uploadURL(t *regTarget, id string) string {
@@ -498,6 +544,12 @@ func (s *Server) regStartUpload(w http.ResponseWriter, r *http.Request, p *Princ
 			return ok
 		}
 		// Not mountable: fall through to a normal upload, as the spec says.
+	}
+	if n, _, err := s.regOpenUploads(ctx, t.repo.ID); err != nil {
+		return regInternal(s, "count uploads", err)
+	} else if n >= maxOpenUploads {
+		return regErrorf(http.StatusTooManyRequests, registry.CodeTooManyRequests,
+			"%s already has %d uploads in progress: finish or cancel some first (unfinished uploads expire after a day)", t.repo.Name, n)
 	}
 	now := s.now()
 	up := &model.RegistryUpload{ID: auth.RandomToken(16), ImageID: img.ID, CreatedAt: now, UpdatedAt: now}
@@ -590,39 +642,53 @@ func (s *Server) regAppend(r *http.Request, t *regTarget, up *model.RegistryUplo
 	if err != nil {
 		return regInternal(s, "settings", err)
 	}
-	max := int64(1) << 62
+	limit := int64(1) << 62
 	if rs.QuotaMB > 0 {
-		max = mb(rs.QuotaMB) - up.Size
+		// The repository's uploads in progress (this one included) may
+		// together hold at most the quota, so many open uploads can't
+		// each fill it; completed blobs are checked against the quota
+		// when the upload finishes (regCheckQuota).
+		_, open, err := s.regOpenUploads(ctx, t.repo.ID)
+		if err != nil {
+			return regInternal(s, "usage", err)
+		}
+		limit = max(mb(rs.QuotaMB)-open, 0)
 	}
-	hr := &hashingReader{r: r.Body, h: h, max: max}
-	key := uploadPartKey(t.repo.ID, up.ID, up.Parts)
+	hr := &hashingReader{r: r.Body, h: h, max: limit}
+	suffix := auth.RandomToken(8)
+	key := uploadPartKey(t.repo.ID, up.ID, up.Parts, suffix)
+	cleanup := func() { _ = s.store.Delete(context.WithoutCancel(ctx), key) }
 	declared := r.ContentLength
 	if err := s.store.Put(ctx, key, hr, declared); err != nil {
-		_ = s.store.Delete(context.WithoutCancel(ctx), key)
-		if hr.n > max {
-			return regErrorf(http.StatusForbidden, registry.CodeDenied, "the blob is larger than the repository's registry quota")
+		cleanup()
+		if hr.n > limit {
+			return regErrorf(http.StatusForbidden, registry.CodeDenied,
+				"the upload would take the repository's uploads in progress over its %d MiB registry quota", rs.QuotaMB)
 		}
 		return regErrorf(http.StatusBadRequest, registry.CodeBlobUploadInvalid, "storing the chunk failed: %v", err)
 	}
 	if hr.n == 0 {
-		_ = s.store.Delete(ctx, key)
+		cleanup()
 		return nil
 	}
 	state, err := h.(encoding.BinaryMarshaler).MarshalBinary()
 	if err != nil {
+		cleanup()
 		return regInternal(s, "save hash", err)
 	}
+	partIDs := strings.Join(append(regPartIDs(up), suffix), ",")
 	res, err := s.db.NewUpdate().Model((*model.RegistryUpload)(nil)).
-		Set("size = ?, parts = ?, hash_state = ?, updated_at = ?", up.Size+hr.n, up.Parts+1, state, s.now()).
+		Set("size = ?, parts = ?, part_ids = ?, hash_state = ?, updated_at = ?", up.Size+hr.n, up.Parts+1, partIDs, state, s.now()).
 		Where("id = ? AND size = ? AND parts = ?", up.ID, up.Size, up.Parts).Exec(ctx)
 	if err != nil {
+		cleanup()
 		return regInternal(s, "update upload", err)
 	}
 	if n, _ := res.RowsAffected(); n == 0 {
-		_ = s.store.Delete(ctx, key)
+		cleanup()
 		return regErrorf(http.StatusConflict, registry.CodeBlobUploadInvalid, "the upload changed concurrently")
 	}
-	up.Size, up.Parts, up.HashState = up.Size+hr.n, up.Parts+1, state
+	up.Size, up.Parts, up.PartIDs, up.HashState = up.Size+hr.n, up.Parts+1, partIDs, state
 	return nil
 }
 
@@ -666,33 +732,116 @@ func (s *Server) regCompleteUpload(w http.ResponseWriter, r *http.Request, t *re
 		s.regDropUpload(context.WithoutCancel(ctx), t.repo.ID, up)
 		return regErrorf(http.StatusBadRequest, registry.CodeDigestInvalid, "the uploaded content's digest is %s, not %s", got, digest)
 	}
-	img := &model.RegistryImage{ID: up.ImageID, RepoID: t.repo.ID}
 	if rerr := s.regCheckQuota(ctx, t.repo, digest, up.Size); rerr != nil {
 		s.regDropUpload(context.WithoutCancel(ctx), t.repo.ID, up)
 		return rerr
 	}
-	// Link first: the garbage collector never deletes a linked blob (see
-	// registryGC).
-	link := &model.RegistryImageBlob{ImageID: img.ID, Digest: digest, CreatedAt: s.now()}
-	if _, err := s.db.NewInsert().Model(link).On("CONFLICT (image_id, digest) DO NOTHING").Exec(ctx); err != nil {
-		return regInternal(s, "link blob", err)
-	}
-	exists, err := s.db.NewSelect().Model((*model.RegistryBlob)(nil)).Where("digest = ?", digest).Exists(ctx)
-	if err != nil {
-		return regInternal(s, "check blob", err)
-	}
-	if !exists {
-		if err := s.store.Put(ctx, blobStorageKey(digest), &partsReader{ctx: ctx, s: s, repoID: t.repo.ID, up: up}, up.Size); err != nil {
-			return regInternal(s, "store blob", err)
+	// Store the blob, then link it. The garbage collector deletes only
+	// blobs nothing links, so once linked, a blob whose row is still there
+	// stays; if it collected the row between the two steps, store it again.
+	for i := 0; ; i++ {
+		if rerr := s.regStoreBlob(ctx, t, up, digest); rerr != nil {
+			return rerr
 		}
-		b := &model.RegistryBlob{Digest: digest, Size: up.Size, CreatedAt: s.now()}
-		if _, err := s.db.NewInsert().Model(b).On("CONFLICT (digest) DO NOTHING").Exec(ctx); err != nil {
-			return regInternal(s, "record blob", err)
+		if i > 0 {
+			break
+		}
+		if err := s.regUpsertLink(ctx, up.ImageID, digest); err != nil {
+			return regInternal(s, "link blob", err)
+		}
+		exists, err := s.db.NewSelect().Model((*model.RegistryBlob)(nil)).Where("digest = ?", digest).Exists(ctx)
+		if err != nil {
+			return regInternal(s, "check blob", err)
+		}
+		if exists {
+			break
 		}
 	}
 	s.regDropUpload(context.WithoutCancel(ctx), t.repo.ID, up)
 	s.blobCreated(w, t, digest)
 	return nil
+}
+
+// regStoreBlob moves an upload's parts into the content-addressed blob
+// unless the blob is already stored. The parts are hashed again on the
+// way: storage keys are shared by every repository, so content that
+// doesn't match its digest must never land there.
+func (s *Server) regStoreBlob(ctx context.Context, t *regTarget, up *model.RegistryUpload, digest string) *regErr {
+	exists, err := s.db.NewSelect().Model((*model.RegistryBlob)(nil)).Where("digest = ?", digest).Exists(ctx)
+	if err != nil {
+		return regInternal(s, "check blob", err)
+	}
+	if exists {
+		return nil
+	}
+	vr := &verifyingReader{r: &partsReader{ctx: ctx, s: s, repoID: t.repo.ID, up: up}, h: sha256.New(), size: up.Size, digest: digest}
+	if err := s.store.Put(ctx, blobStorageKey(digest), vr, up.Size); err != nil {
+		if errors.Is(vr.err, errBlobMismatch) {
+			s.regDropUpload(context.WithoutCancel(ctx), t.repo.ID, up)
+			return regErrorf(http.StatusBadRequest, registry.CodeDigestInvalid, "the stored upload doesn't match digest %s; upload the blob again", digest)
+		}
+		return regInternal(s, "store blob", err)
+	}
+	b := &model.RegistryBlob{Digest: digest, Size: up.Size, CreatedAt: s.now()}
+	if _, err := s.db.NewInsert().Model(b).On("CONFLICT (digest) DO NOTHING").Exec(ctx); err != nil {
+		return regInternal(s, "record blob", err)
+	}
+	return nil
+}
+
+var errBlobMismatch = errors.New("registry: content doesn't match its digest")
+
+// verifyingReader passes on exactly size bytes that must hash to digest.
+// It holds back the last bytes and fails if they don't match (or there are
+// too few), so a storage backend never commits a wrong blob.
+type verifyingReader struct {
+	r      io.Reader
+	h      hash.Hash
+	n      int64
+	size   int64
+	digest string
+	err    error
+	ok     bool
+}
+
+func (v *verifyingReader) verify() error {
+	if !v.ok && v.err == nil {
+		if "sha256:"+hex.EncodeToString(v.h.Sum(nil)) == v.digest {
+			v.ok = true
+		} else {
+			v.err = errBlobMismatch
+		}
+	}
+	return v.err
+}
+
+func (v *verifyingReader) Read(p []byte) (int, error) {
+	if v.err != nil {
+		return 0, v.err
+	}
+	if v.n == v.size {
+		if err := v.verify(); err != nil {
+			return 0, err
+		}
+		return 0, io.EOF
+	}
+	if rem := v.size - v.n; int64(len(p)) > rem {
+		p = p[:rem]
+	}
+	n, err := v.r.Read(p)
+	v.h.Write(p[:n])
+	v.n += int64(n)
+	if v.n == v.size {
+		if err := v.verify(); err != nil {
+			return 0, err
+		}
+		return n, nil
+	}
+	if err == io.EOF {
+		v.err = errBlobMismatch // shorter than recorded
+		return 0, v.err
+	}
+	return n, err
 }
 
 // partsReader reads an upload's parts in order.
@@ -701,6 +850,7 @@ type partsReader struct {
 	s      *Server
 	repoID int64
 	up     *model.RegistryUpload
+	ids    []string
 	n      int
 	cur    io.ReadCloser
 }
@@ -711,7 +861,10 @@ func (p *partsReader) Read(b []byte) (int, error) {
 			if p.n >= p.up.Parts {
 				return 0, io.EOF
 			}
-			rc, err := p.s.store.Get(p.ctx, uploadPartKey(p.repoID, p.up.ID, p.n))
+			if p.ids == nil {
+				p.ids = regPartIDs(p.up)
+			}
+			rc, err := p.s.store.Get(p.ctx, uploadPartKey(p.repoID, p.up.ID, p.n, p.ids[p.n]))
 			if err != nil {
 				return 0, err
 			}
@@ -730,9 +883,11 @@ func (p *partsReader) Read(b []byte) (int, error) {
 	}
 }
 
+// regDropUpload deletes an upload and everything stored under it,
+// including chunks of requests that lost a race and couldn't clean up.
 func (s *Server) regDropUpload(ctx context.Context, repoID int64, up *model.RegistryUpload) {
-	for i := 0; i < up.Parts; i++ {
-		_ = s.store.Delete(ctx, uploadPartKey(repoID, up.ID, i))
+	if err := s.store.DeletePrefix(ctx, uploadPrefix(repoID, up.ID)); err != nil {
+		s.log.Warn("registry: delete upload parts", "upload", up.ID, "err", err)
 	}
 	_, _ = s.db.NewDelete().Model((*model.RegistryUpload)(nil)).Where("id = ?", up.ID).Exec(ctx)
 }
@@ -853,14 +1008,8 @@ func (s *Server) regPutManifest(w http.ResponseWriter, r *http.Request, p *Princ
 			}
 		}
 	} else {
+		// The blobs are checked in the transaction below.
 		for _, d := range man.Blobs() {
-			ok, err := s.db.NewSelect().Model((*model.RegistryImageBlob)(nil)).Where("image_id = ? AND digest = ?", img.ID, d).Exists(ctx)
-			if err != nil {
-				return regInternal(s, "check blob", err)
-			}
-			if !ok {
-				return regErrorf(http.StatusBadRequest, registry.CodeManifestBlobUnknown, "blob %s isn't in %s; push it first", d, t.name)
-			}
 			refs[d] = "blob"
 		}
 		imageSize = man.Size()
@@ -874,7 +1023,35 @@ func (s *Server) regPutManifest(w http.ResponseWriter, r *http.Request, p *Princ
 	now := s.now()
 	created := false
 	var m *model.RegistryManifest
+	var missing *regErr
+	errMissing := errors.New("missing blob")
 	err = s.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+		// Every blob must be linked to the image and stored. Touching the
+		// link restarts its garbage-collection grace period, and inside
+		// the transaction that adds the references it can't be collected
+		// between the check and the commit.
+		var blobs []string
+		if !registry.IsIndex(mediaType) {
+			blobs = man.Blobs()
+		}
+		for _, d := range blobs {
+			res, err := tx.NewUpdate().Model((*model.RegistryImageBlob)(nil)).Set("created_at = ?", now).
+				Where("image_id = ? AND digest = ?", img.ID, d).Exec(ctx)
+			if err != nil {
+				return err
+			}
+			n, _ := res.RowsAffected()
+			stored := false
+			if n > 0 {
+				if stored, err = tx.NewSelect().Model((*model.RegistryBlob)(nil)).Where("digest = ?", d).Exists(ctx); err != nil {
+					return err
+				}
+			}
+			if !stored {
+				missing = regErrorf(http.StatusBadRequest, registry.CodeManifestBlobUnknown, "blob %s isn't in %s; push it first", d, t.name)
+				return errMissing
+			}
+		}
 		m = new(model.RegistryManifest)
 		err := tx.NewSelect().Model(m).Where("image_id = ? AND digest = ?", img.ID, digest).Scan(ctx)
 		if errors.Is(err, sql.ErrNoRows) {
@@ -909,6 +1086,9 @@ func (s *Server) regPutManifest(w http.ResponseWriter, r *http.Request, p *Princ
 		_, err = tx.NewUpdate().Model((*model.RegistryImage)(nil)).Set("updated_at = ?", now).Where("id = ?", img.ID).Exec(ctx)
 		return err
 	})
+	if errors.Is(err, errMissing) {
+		return missing
+	}
 	if err != nil {
 		return regInternal(s, "store manifest", err)
 	}
@@ -977,11 +1157,30 @@ func (s *Server) regDeleteManifest(w http.ResponseWriter, r *http.Request, p *Pr
 // deleteManifest removes a manifest and its tags. Blobs stay until the
 // garbage collector finds them unused.
 func (s *Server) deleteManifest(ctx context.Context, t *regTarget, m *model.RegistryManifest) error {
-	if _, err := s.db.NewDelete().Model((*model.RegistryManifest)(nil)).Where("id = ?", m.ID).Exec(ctx); err != nil {
+	err := s.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+		if err := regTouchLinks(ctx, tx, s.now(), []int64{m.ID}); err != nil {
+			return err
+		}
+		_, err := tx.NewDelete().Model((*model.RegistryManifest)(nil)).Where("id = ?", m.ID).Exec(ctx)
+		return err
+	})
+	if err != nil {
 		return err
 	}
 	s.hooksPackage(ctx, t, m, "", "deleted", userOrNil(principal(ctx)))
 	return nil
+}
+
+// regTouchLinks restarts the garbage-collection grace period of the blob
+// links the given manifests use. Called before deleting manifests: a
+// client re-pushing the image right after sees the layers still there
+// (HEAD succeeds) and skips uploading them, so they must survive until
+// its manifest arrives.
+func regTouchLinks(ctx context.Context, db bun.IDB, now time.Time, manifestIDs []int64) error {
+	_, err := db.NewUpdate().Model((*model.RegistryImageBlob)(nil)).Set("created_at = ?", now).
+		Where(`EXISTS (SELECT 1 FROM registry_manifest_refs r JOIN registry_manifests m ON m.id = r.manifest_id
+			WHERE m.id IN (?) AND m.image_id = rib.image_id AND r.digest = rib.digest)`, bun.List(manifestIDs)).Exec(ctx)
+	return err
 }
 
 // ---- tags and catalog ----

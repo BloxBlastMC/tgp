@@ -186,22 +186,35 @@ func (s *Server) registryGC(ctx context.Context) error {
 	}
 	// 3. Untagged manifests past retention that no index in their image
 	// lists. Deleting an index can orphan its children, hence the loop.
+	// Their blob links get a fresh grace period (see regTouchLinks).
 	cutoff := now.Add(-time.Duration(rs.UntaggedRetentionDays) * 24 * time.Hour)
+	const untagged = `rm.created_at < ? AND NOT EXISTS (SELECT 1 FROM registry_tags t WHERE t.manifest_id = rm.id)
+		AND NOT EXISTS (SELECT 1 FROM registry_manifest_refs r JOIN registry_manifests p ON p.id = r.manifest_id
+			WHERE p.image_id = rm.image_id AND r.digest = rm.digest AND r.kind = 'manifest')`
 	for i := 0; i < 5; i++ {
-		res, err := s.db.NewDelete().Model((*model.RegistryManifest)(nil)).
-			Where("created_at < ?", cutoff).
-			Where("NOT EXISTS (SELECT 1 FROM registry_tags t WHERE t.manifest_id = rm.id)").
-			Where(`NOT EXISTS (SELECT 1 FROM registry_manifest_refs r JOIN registry_manifests p ON p.id = r.manifest_id
-				WHERE p.image_id = rm.image_id AND r.digest = rm.digest AND r.kind = 'manifest')`).Exec(ctx)
+		var ids []int64
+		if err := s.db.NewSelect().Model((*model.RegistryManifest)(nil)).Column("rm.id").Where(untagged, cutoff).
+			Limit(1000).Scan(ctx, &ids); err != nil {
+			return fmt.Errorf("untagged manifests: %w", err)
+		}
+		if len(ids) == 0 {
+			break
+		}
+		err := s.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+			if err := regTouchLinks(ctx, tx, now, ids); err != nil {
+				return err
+			}
+			_, err := tx.NewDelete().Model((*model.RegistryManifest)(nil)).Where("rm.id IN (?)", bun.List(ids)).
+				Where(untagged, cutoff).Exec(ctx)
+			return err
+		})
 		if err != nil {
 			return fmt.Errorf("untagged manifests: %w", err)
 		}
-		if n, _ := res.RowsAffected(); n == 0 {
-			break
-		}
 	}
 	// 4. Blob links no manifest of the image uses (abandoned pushes,
-	// deleted manifests), after a day.
+	// deleted manifests), a day after they were last pushed, used by a
+	// manifest push or freed by a manifest delete.
 	if _, err := s.db.NewDelete().Model((*model.RegistryImageBlob)(nil)).
 		Where("created_at < ?", now.Add(-24*time.Hour)).
 		Where(`NOT EXISTS (SELECT 1 FROM registry_manifest_refs r JOIN registry_manifests m ON m.id = r.manifest_id
@@ -218,9 +231,11 @@ func (s *Server) registryGC(ctx context.Context) error {
 		return fmt.Errorf("orphan blobs: %w", err)
 	}
 	for _, d := range orphans {
-		// The row goes first, conditionally: an upload of the same blob
-		// links it before checking for the row, so either it sees no row
-		// and stores the blob again, or this delete matches nothing.
+		// The row goes first, in one conditional statement that re-checks
+		// nothing links or references the blob, and the stored blob only
+		// after it's committed. An upload of the same blob links it and
+		// then checks the row is still there, storing it again if not;
+		// a manifest push requires the row.
 		res, err := s.db.NewDelete().Model((*model.RegistryBlob)(nil)).Where("digest = ?", d).
 			Where("NOT EXISTS (SELECT 1 FROM registry_image_blobs ib WHERE ib.digest = rb.digest)").
 			Where("NOT EXISTS (SELECT 1 FROM registry_manifest_refs r WHERE r.digest = rb.digest)").Exec(ctx)

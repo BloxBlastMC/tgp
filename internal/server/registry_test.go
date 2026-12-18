@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"strings"
 	"testing"
@@ -24,6 +25,7 @@ import (
 	"git.taile67276.ts.net/BloxBlast/tgp/internal/api/apigen"
 	"git.taile67276.ts.net/BloxBlast/tgp/internal/ci/runnerapi"
 	"git.taile67276.ts.net/BloxBlast/tgp/internal/model"
+	"git.taile67276.ts.net/BloxBlast/tgp/internal/storage"
 )
 
 type specT = runnerapi.JobSpec
@@ -323,10 +325,16 @@ func TestRegistryQuotaAndRetention(t *testing.T) {
 		t.Fatal(err)
 	}
 	e.srv.ci.now = func() time.Time { return time.Now().Add(20 * 24 * time.Hour) }
-	for i := 0; i < 2; i++ {
-		if err := e.srv.RunRegistryGC(ctx); err != nil {
-			t.Fatal(err)
-		}
+	if err := e.srv.RunRegistryGC(ctx); err != nil {
+		t.Fatal(err)
+	}
+	// Collecting the manifest gave its blob links a fresh day of grace.
+	if n, _ := e.db.NewSelect().Model((*model.RegistryBlob)(nil)).Count(ctx); n == 0 {
+		t.Fatal("blobs collected together with their manifest")
+	}
+	e.srv.ci.now = func() time.Time { return time.Now().Add(21*24*time.Hour + time.Hour) }
+	if err := e.srv.RunRegistryGC(ctx); err != nil {
+		t.Fatal(err)
 	}
 	if n, _ := e.db.NewSelect().Model((*model.RegistryBlob)(nil)).Count(ctx); n != 0 {
 		t.Fatalf("%d blobs left after collecting everything", n)
@@ -483,5 +491,179 @@ func TestPackagesAPI(t *testing.T) {
 	}
 	if r := e.admin.do("PATCH", "/admin/registry/settings", map[string]any{"untagged_retention_days": 0}); r.status != 422 && r.status != 400 {
 		t.Fatalf("invalid settings: %d %s", r.status, r.body)
+	}
+}
+
+// regUploadRow loads the upload a Location or Docker-Upload-UUID names.
+func (e *regEnv) regUploadRow(t *testing.T, id string) *model.RegistryUpload {
+	t.Helper()
+	up := new(model.RegistryUpload)
+	if err := e.db.NewSelect().Model(up).Where("id = ?", id).Scan(context.Background()); err != nil {
+		t.Fatalf("upload %s: %v", id, err)
+	}
+	return up
+}
+
+func TestRegistryUploadLimits(t *testing.T) {
+	e := newRegEnv(t)
+	tok := e.miaToken
+	ctx := context.Background()
+	e.admin.mustDo("POST", "/repos", map[string]any{"name": "finance", "auto_init": true}, 201)
+	rs := defaultRegistrySettings()
+	rs.QuotaMB = 1
+	if err := e.srv.saveRegistrySettings(ctx, rs); err != nil {
+		t.Fatal(err)
+	}
+	start := func() (string, string) {
+		t.Helper()
+		res, body := e.raw("POST", "/v2/bloxblast/finance/app/blobs/uploads/", tok, nil, nil)
+		if res.StatusCode != 202 {
+			t.Fatalf("start: %d %s", res.StatusCode, body)
+		}
+		return res.Header.Get("Location"), res.Header.Get("Docker-Upload-UUID")
+	}
+	chunk := bytes.Repeat([]byte("x"), 700<<10)
+
+	// Uploads in progress together can't hold more than the quota.
+	locA, idA := start()
+	if res, body := e.raw("PATCH", locA, tok, chunk, nil); res.StatusCode != 202 {
+		t.Fatalf("first upload: %d %s", res.StatusCode, body)
+	}
+	locB, _ := start()
+	if res, body := e.raw("PATCH", locB, tok, chunk, nil); res.StatusCode != 403 || !strings.Contains(string(body), "DENIED") {
+		t.Fatalf("second upload over quota: %d %s", res.StatusCode, body)
+	}
+	if res, body := e.raw("PATCH", locB, tok, chunk[:200<<10], nil); res.StatusCode != 202 {
+		t.Fatalf("second upload within quota: %d %s", res.StatusCode, body)
+	}
+
+	// At most maxOpenUploads uploads per repository.
+	for i := 2; i < maxOpenUploads; i++ {
+		start()
+	}
+	res, body := e.raw("POST", "/v2/bloxblast/finance/other/blobs/uploads/", tok, nil, nil)
+	if res.StatusCode != 429 || !strings.Contains(string(body), "TOOMANYREQUESTS") {
+		t.Fatalf("too many uploads: %d %s", res.StatusCode, body)
+	}
+
+	// Deleting the repository deletes its uploads' parts.
+	repo, err := e.srv.repos.Get(ctx, e.db, "finance")
+	if err != nil {
+		t.Fatal(err)
+	}
+	up := e.regUploadRow(t, idA)
+	key := uploadPartKey(repo.ID, up.ID, 0, regPartIDs(up)[0])
+	rc, err := e.srv.store.Get(ctx, key)
+	if err != nil {
+		t.Fatalf("part %s: %v", key, err)
+	}
+	rc.Close()
+	e.admin.mustDo("DELETE", "/repos/finance", nil, 204)
+	if _, err := e.srv.store.Get(ctx, key); !errors.Is(err, storage.ErrNotFound) {
+		t.Fatalf("part survived the repository: %v", err)
+	}
+}
+
+func TestRegistryUploadIntegrity(t *testing.T) {
+	e := newRegEnv(t)
+	tok := e.miaToken
+	ctx := context.Background()
+	res, _ := e.raw("POST", "/v2/bloxblast/game/blobs/blobs/uploads/", tok, nil, nil)
+	if res.StatusCode != 202 {
+		t.Fatalf("start: %d", res.StatusCode)
+	}
+	loc, id := res.Header.Get("Location"), res.Header.Get("Docker-Upload-UUID")
+	tgt, rerr := e.srv.regResolve(ctx, "bloxblast/game/blobs")
+	if rerr != nil {
+		t.Fatal(rerr)
+	}
+
+	// Two requests appending the same part: the loser must neither
+	// overwrite nor delete the winner's chunk.
+	up1, up2 := e.regUploadRow(t, id), e.regUploadRow(t, id)
+	good := []byte("the-real-content")
+	patch := func(up *model.RegistryUpload, b []byte) *regErr {
+		return e.srv.regAppend(httptest.NewRequest("PATCH", loc, bytes.NewReader(b)), tgt, up)
+	}
+	if rerr := patch(up1, good); rerr != nil {
+		t.Fatalf("winner: %v", rerr)
+	}
+	if rerr := patch(up2, []byte("a-forged-content")); rerr == nil || rerr.Status != 409 {
+		t.Fatalf("loser: %v", rerr)
+	}
+	up := e.regUploadRow(t, id)
+	key := uploadPartKey(tgt.repo.ID, id, 0, regPartIDs(up)[0])
+	rc, err := e.srv.store.Get(ctx, key)
+	if err != nil {
+		t.Fatalf("winner's chunk: %v", err)
+	}
+	got, _ := io.ReadAll(rc)
+	rc.Close()
+	if !bytes.Equal(got, good) {
+		t.Fatalf("winner's chunk is %q", got)
+	}
+
+	// Stored parts that don't match the recorded hash never become the
+	// blob: the parts are hashed again while they're copied.
+	if err := e.srv.store.Put(ctx, key, strings.NewReader("tampered-content"), 16); err != nil {
+		t.Fatal(err)
+	}
+	sum := sha256.Sum256(good)
+	digest := "sha256:" + hex.EncodeToString(sum[:])
+	res, body := e.raw("PUT", loc+"?digest="+digest, tok, nil, nil)
+	if res.StatusCode != 400 || !strings.Contains(string(body), "DIGEST_INVALID") {
+		t.Fatalf("tampered upload: %d %s", res.StatusCode, body)
+	}
+	if n, _ := e.db.NewSelect().Model((*model.RegistryBlob)(nil)).Where("digest = ?", digest).Count(ctx); n != 0 {
+		t.Fatal("tampered blob recorded")
+	}
+	if _, err := e.srv.store.Get(ctx, blobStorageKey(digest)); !errors.Is(err, storage.ErrNotFound) {
+		t.Fatalf("tampered blob stored: %v", err)
+	}
+	if n, _ := e.db.NewSelect().Model((*model.RegistryUpload)(nil)).Where("id = ?", id).Count(ctx); n != 0 {
+		t.Fatal("tampered upload kept")
+	}
+}
+
+func TestRegistryRepushAfterDelete(t *testing.T) {
+	e := newRegEnv(t)
+	tok := e.miaToken
+	ctx := context.Background()
+	img, _ := random.Image(1024, 2)
+	ref := e.ref(t, "bloxblast/game/app:v1")
+	if err := remote.Write(ref, img, basic(tok)); err != nil {
+		t.Fatal(err)
+	}
+	// Days later the image is deleted and pushed again. The client sees
+	// the layers are still there and skips them, so the garbage collector
+	// must leave them until the manifest arrives.
+	e.srv.ci.now = func() time.Time { return time.Now().Add(3 * 24 * time.Hour) }
+	if err := remote.Delete(e.ref(t, "bloxblast/game/app@"+mustDigest(t, img)), basic(tok)); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.srv.RunRegistryGC(ctx); err != nil {
+		t.Fatal(err)
+	}
+	layers, _ := img.Layers()
+	for _, l := range layers {
+		d, _ := l.Digest()
+		if res, _ := e.raw("HEAD", "/v2/bloxblast/game/app/blobs/"+d.String(), tok, nil, nil); res.StatusCode != 200 {
+			t.Fatalf("layer %s collected right after the delete: %d", d, res.StatusCode)
+		}
+	}
+	if err := remote.Write(ref, img, basic(tok)); err != nil {
+		t.Fatalf("re-push: %v", err)
+	}
+
+	// A manifest needs its blobs stored, not just linked.
+	d, _ := layers[0].Digest()
+	if _, err := e.db.NewDelete().Model((*model.RegistryBlob)(nil)).Where("digest = ?", d.String()).Exec(ctx); err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := img.RawManifest()
+	mt, _ := img.MediaType()
+	res, body := e.raw("PUT", "/v2/bloxblast/game/app/manifests/v2", tok, raw, map[string]string{"Content-Type": string(mt)})
+	if res.StatusCode != 400 || !strings.Contains(string(body), "MANIFEST_BLOB_UNKNOWN") {
+		t.Fatalf("manifest with an unstored blob: %d %s", res.StatusCode, body)
 	}
 }

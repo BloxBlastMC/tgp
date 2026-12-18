@@ -77,7 +77,7 @@ Admins set these under **Admin → Registry** or with
 
 | Setting | Default | What it does |
 | --- | --- | --- |
-| `quota_mb` | 10240 | Storage per repository. A blob is counted once per repository however many images use it. A push that would go over is refused with `DENIED` and a message saying how much is used. 0 = no quota. |
+| `quota_mb` | 10240 | Storage per repository. A blob is counted once per repository however many images use it. A push that would go over is refused with `DENIED` and a message saying how much is used. Uploads in progress count too: together they can hold at most the quota. 0 = no quota. |
 | `untagged_retention_days` | 7 | Untagged versions older than this are deleted. Platform images inside a tagged multi-platform image are kept with it. |
 | `keep_last_tags` | 0 | Keep only the newest N tags matching `keep_last_tags_patterns` per image; older ones are deleted (and their versions then age out as untagged). 0 = keep every tag. |
 | `keep_last_tags_patterns` | `g*` | Globs of the tags `keep_last_tags` applies to, so moving tags like `master` or `latest` are never pruned. |
@@ -88,12 +88,17 @@ Garbage collection runs with the CI janitor, at most once a minute:
 2. surplus tags (`keep_last_tags`) are deleted;
 3. untagged versions past retention are deleted;
 4. blobs an image holds but none of its versions uses (an abandoned push, a
-   deleted version) are released after a day;
+   deleted version) are released a day after they were last pushed or
+   used, or after their version was deleted;
 5. blobs no image holds any more are deleted from storage after an hour;
 6. images left with nothing in them disappear.
 
 The grace periods keep a push in progress (layers first, manifest last)
-from losing its layers.
+from losing its layers, including a re-push right after a delete, when the
+client finds the layers still there and skips uploading them.
+
+A repository can have at most 32 uploads in progress; more are refused with
+`TOOMANYREQUESTS` until some finish, are cancelled or expire.
 
 ## Storage
 
@@ -103,7 +108,9 @@ blob storage as CI artifacts (local disk or S3, see
 them. Manifests and tags live in the database. Uploads in progress are kept
 as parts in blob storage with their hash state in the database, so chunked
 uploads work across several server nodes; on S3 each finished blob is
-assembled from its parts with one more copy.
+assembled from its parts with one more copy. The parts are hashed again
+while they're assembled, so a blob is never stored under a digest its
+content doesn't match.
 
 `tgp-server backup` includes the registry's database tables and, with
 local storage, its blobs; see [backup.md](backup.md).
