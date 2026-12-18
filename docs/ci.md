@@ -358,7 +358,12 @@ A cache saves dependency directories between runs:
 - **Lookup.** The step restores the cache with exactly `key`. Failing that,
   it restores the newest cache whose key starts with a `restore-keys` prefix.
   The paths must match too: the same key with different paths is a different
-  cache.
+  cache. So must the kind of job: a cache saved by a container job never
+  restores into a host job, and the other way round.
+- **Paths.** Relative paths and `~` are stored relative to the workspace and
+  home, so they restore into the current job's directories (fresh for each
+  host job). Restoring only writes inside the step's `path` entries; anything
+  else in the archive is skipped with a warning.
 - **Saving.** If there was no exact hit, the cache is saved when the job
   succeeds, after its last step (in "Complete job"). A key, once saved, isn't
   overwritten: change the key (that's what `hashFiles` is for).

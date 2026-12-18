@@ -369,19 +369,127 @@ type cacheSave struct {
 	key     string
 	version string
 	paths   pathSet
+	roots   cacheRoots
 }
 
-// cacheVersion ties a cache to its paths, so the same key with different
-// paths doesn't restore the wrong files.
-func cacheVersion(pathInput string) string {
+// cacheVersion ties a cache to its paths and the kind of executor that
+// saved it, so the same key with different paths doesn't restore the wrong
+// files, and a cache saved inside a container never restores onto a host.
+func cacheVersion(pathInput, executor string) string {
 	var lines []string
 	for _, l := range strings.Split(pathInput, "\n") {
 		if l = strings.TrimSpace(l); l != "" {
 			lines = append(lines, l)
 		}
 	}
-	h := sha256.Sum256([]byte(strings.Join(lines, "\n") + "|tar.gz|tgp-cache-1"))
+	h := sha256.Sum256([]byte(strings.Join(lines, "\n") + "|tar.gz|" + executor + "|tgp-cache-2"))
 	return hex.EncodeToString(h[:16])
+}
+
+// executorKind is "host" for host jobs and "container" otherwise.
+func (j *jobRun) executorKind() string {
+	if _, ok := j.env.(*hostEnv); ok {
+		return "host"
+	}
+	return "container"
+}
+
+// cacheRoots names cache archive entries relative to where they came
+// from: workspace/..., home/..., and root/... for other absolute paths. The
+// host executor gives every job a fresh workspace and home, so a cache
+// restores into the restoring job's directories.
+type cacheRoots struct{ ws, home string }
+
+func (c cacheRoots) name(full string) string {
+	type root struct{ dir, prefix string }
+	rs := []root{{path.Clean(c.ws), "workspace"}, {path.Clean(c.home), "home"}}
+	if len(rs[1].dir) > len(rs[0].dir) { // the deeper one first, if nested
+		rs[0], rs[1] = rs[1], rs[0]
+	}
+	for _, r := range rs {
+		if r.dir != "/" && path.IsAbs(r.dir) && (full == r.dir || strings.HasPrefix(full, r.dir+"/")) {
+			return r.prefix + strings.TrimPrefix(full, r.dir)
+		}
+	}
+	return "root" + full
+}
+
+// path is the absolute path of an archive entry name, if it's one name made.
+func (c cacheRoots) path(name string) (string, bool) {
+	top, rest, _ := strings.Cut(path.Clean("/" + name)[1:], "/")
+	dir := map[string]string{"workspace": c.ws, "home": c.home, "root": "/"}[top]
+	if !path.IsAbs(dir) {
+		return "", false
+	}
+	return path.Join(dir, rest), true
+}
+
+// confineCacheTar rewrites a cache archive from r into a tar rooted at "/"
+// on w, keeping only entries inside the paths the step asked for. Caches
+// are shared by a branch's jobs (and read by other branches), so a crafted
+// one must not write anywhere else, also not through a symlink it brings
+// along. dropped counts the entries left out.
+func confineCacheTar(r io.Reader, w io.Writer, roots cacheRoots, ps pathSet) (dropped int, err error) {
+	var allowed []string
+	for _, p := range ps.includes {
+		allowed = append(allowed, staticRoot(p))
+	}
+	links := map[string]bool{}
+	ok := func(p string) bool {
+		for d := path.Dir(p); d != "/"; d = path.Dir(d) {
+			if links[d] {
+				return false
+			}
+		}
+		for _, a := range allowed {
+			if a == "/" || p == a || strings.HasPrefix(p, a+"/") {
+				return true
+			}
+		}
+		return false
+	}
+	tr, tw := tar.NewReader(r), tar.NewWriter(w)
+	for {
+		hdr, err := tr.Next()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return dropped, err
+		}
+		full, keep := roots.path(hdr.Name)
+		keep = keep && full != "/" && ok(full)
+		h := *hdr
+		switch hdr.Typeflag {
+		case tar.TypeDir, tar.TypeReg, tar.TypeSymlink:
+		case tar.TypeLink:
+			target, tok := roots.path(hdr.Linkname)
+			keep = keep && tok && target != "/" && ok(target)
+			h.Linkname = strings.TrimPrefix(target, "/")
+		default:
+			keep = false
+		}
+		if !keep {
+			dropped++
+			continue
+		}
+		if hdr.Typeflag == tar.TypeSymlink {
+			links[full] = true
+		}
+		h.Name = strings.TrimPrefix(full, "/")
+		if hdr.Typeflag == tar.TypeDir {
+			h.Name += "/"
+		}
+		if err := tw.WriteHeader(&h); err != nil {
+			return dropped, err
+		}
+		if hdr.Typeflag == tar.TypeReg {
+			if _, err := io.Copy(tw, tr); err != nil {
+				return dropped, err
+			}
+		}
+	}
+	return dropped, tw.Close()
 }
 
 func lines(s string) []string {
@@ -411,7 +519,7 @@ func (j *jobRun) cache(ctx context.Context, n int, with map[string]string) (map[
 	if err != nil {
 		return nil, err
 	}
-	version := cacheVersion(with["path"])
+	version := cacheVersion(with["path"], j.executorKind())
 	outputs := map[string]string{"cache-hit": "false", "cache-primary-key": key, "cache-matched-key": ""}
 	res, err := j.r.client.LookupCache(ctx, j.spec.ID, runnerapi.CacheLookupRequest{Key: key, RestoreKeys: lines(with["restore-keys"]), Version: version})
 	if err != nil {
@@ -425,7 +533,7 @@ func (j *jobRun) cache(ctx context.Context, n int, with map[string]string) (map[
 	}
 	exact := res.Entry != nil && res.Exact
 	if !exact && !lookupOnly {
-		j.cacheSaves = append(j.cacheSaves, cacheSave{step: n, key: key, version: version, paths: ps})
+		j.cacheSaves = append(j.cacheSaves, cacheSave{step: n, key: key, version: version, paths: ps, roots: cacheRoots{ws: j.env.Workspace(), home: j.homeDir(ctx)}})
 	}
 	if res.Entry == nil {
 		if failMiss {
@@ -442,7 +550,7 @@ func (j *jobRun) cache(ctx context.Context, n int, with map[string]string) (map[
 	}
 	j.printf(n, "Restoring cache %s (%s, saved from %s)", res.Entry.Key, humanBytes(res.Entry.Size), res.Entry.Ref)
 	start := time.Now()
-	if err := j.restoreCache(ctx, res.Entry.ID); err != nil {
+	if err := j.restoreCache(ctx, n, res.Entry.ID, ps); err != nil {
 		if failMiss {
 			return outputs, fmt.Errorf("restoring the cache failed: %w", err)
 		}
@@ -454,7 +562,7 @@ func (j *jobRun) cache(ctx context.Context, n int, with map[string]string) (map[
 	return outputs, nil
 }
 
-func (j *jobRun) restoreCache(ctx context.Context, id int64) error {
+func (j *jobRun) restoreCache(ctx context.Context, n int, id int64, ps pathSet) error {
 	tctx, cancel := transferCtx(ctx)
 	defer cancel()
 	body, err := j.r.client.DownloadCache(tctx, j.spec.ID, id)
@@ -466,7 +574,28 @@ func (j *jobRun) restoreCache(ctx context.Context, id int64) error {
 	if err != nil {
 		return err
 	}
-	return j.env.CopyInTar(ctx, "/", zr)
+	roots := cacheRoots{ws: j.env.Workspace(), home: j.homeDir(ctx)}
+	pr, pw := io.Pipe()
+	type result struct {
+		dropped int
+		err     error
+	}
+	done := make(chan result, 1)
+	go func() {
+		dropped, err := confineCacheTar(zr, pw, roots, ps)
+		pw.CloseWithError(err)
+		done <- result{dropped, err}
+	}()
+	err = j.env.CopyInTar(ctx, "/", pr)
+	pr.CloseWithError(err) // stops the writer if extraction gave up early
+	res := <-done
+	if err == nil && res.err != nil && !errors.Is(res.err, io.ErrClosedPipe) {
+		err = res.err
+	}
+	if err == nil && res.dropped > 0 {
+		j.printf(n, "##[warning]Skipped %d cache entries outside the cache's paths", res.dropped)
+	}
+	return err
 }
 
 // saveCaches runs after the steps: it saves caches that missed, if the
@@ -501,12 +630,12 @@ func (j *jobRun) saveCache(ctx context.Context, cs cacheSave) error {
 	tw := tar.NewWriter(gz)
 	files, err := collect(ctx, j.env, cs.paths, true, func(full string, hdr *tar.Header, r io.Reader) error {
 		h := *hdr
-		h.Name = strings.TrimPrefix(full, "/")
+		h.Name = cs.roots.name(full)
 		if hdr.Typeflag == tar.TypeDir {
 			h.Name += "/"
 		}
 		if hdr.Typeflag == tar.TypeLink { // collect made Linkname absolute
-			h.Linkname = strings.TrimPrefix(hdr.Linkname, "/")
+			h.Linkname = cs.roots.name(hdr.Linkname)
 		}
 		if err := tw.WriteHeader(&h); err != nil {
 			return err
