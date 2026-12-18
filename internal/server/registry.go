@@ -523,9 +523,9 @@ func (s *Server) regOpenUploads(ctx context.Context, repoID int64) (int, int64, 
 
 // regDropIdleUploads discards a repository's uploads no request has
 // touched for uploadIdleTimeout. Each row is deleted only if it's still
-// idle, and its parts are queued for deletion with it, so an upload a
-// client resumes at that moment keeps its parts (its next chunk then finds
-// it gone).
+// idle, and its parts only after that, so an upload a client resumes at
+// that moment keeps its parts (its next chunk then finds it gone). The
+// parts go at once (see regDeleteUploadParts).
 func (s *Server) regDropIdleUploads(ctx context.Context, repoID int64) error {
 	cutoff := s.now().Add(-uploadIdleTimeout)
 	var ids []string
@@ -534,21 +534,33 @@ func (s *Server) regDropIdleUploads(ctx context.Context, repoID int64) error {
 		return err
 	}
 	for _, id := range ids {
-		err := s.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
-			res, err := tx.NewDelete().Model((*model.RegistryUpload)(nil)).Where("id = ? AND updated_at < ?", id, cutoff).Exec(ctx)
-			if err != nil {
-				return err
-			}
-			if n, _ := res.RowsAffected(); n == 0 {
-				return nil
-			}
-			return s.deletePrefixesLater(ctx, tx, uploadPrefix(repoID, id))
-		})
+		res, err := s.db.NewDelete().Model((*model.RegistryUpload)(nil)).Where("id = ? AND updated_at < ?", id, cutoff).Exec(ctx)
 		if err != nil {
 			return err
 		}
+		if n, _ := res.RowsAffected(); n == 0 {
+			continue
+		}
+		s.regDeleteUploadParts(ctx, repoID, id)
 	}
 	return nil
+}
+
+// regDeleteUploadParts deletes everything stored under an upload whose row
+// is gone. Unlike other stored objects (see deleteBlobsLater) the parts go
+// at once rather than after the grace period: holding them for a day would
+// let a client that keeps starting and abandoning uploads fill storage far
+// past the quota, which counts only uploads that still exist. The cost is
+// that a backup taken while an upload is in progress may lack some of its
+// parts; the restored server discards such an upload once it's idle, and
+// the client, whose push was long interrupted by then, starts over.
+// Upload IDs are random, so nothing is written under the prefix again (a
+// request still appending finds the row gone and deletes its own chunk).
+// If deleting fails, deleting the repository removes the parts.
+func (s *Server) regDeleteUploadParts(ctx context.Context, repoID int64, id string) {
+	if err := s.store.DeletePrefix(context.WithoutCancel(ctx), uploadPrefix(repoID, id)); err != nil {
+		s.log.Warn("registry: delete upload parts", "upload", id, "err", err)
+	}
 }
 
 // regHeartbeat marks an upload active (updated_at) every uploadHeartbeat
@@ -1020,25 +1032,18 @@ func (p *partsReader) Read(b []byte) (int, error) {
 	}
 }
 
-// regDropUpload deletes an upload and queues everything stored under it
-// for deletion, including chunks of requests that lost a race and couldn't
-// clean up. Upload IDs are random, so nothing is written under the prefix
-// once the upload is gone (a request still appending finds the row gone
-// and deletes its own chunk).
+// regDropUpload deletes an upload and then everything stored under it,
+// including chunks of requests that lost a race and couldn't clean up.
 func (s *Server) regDropUpload(ctx context.Context, repoID int64, up *model.RegistryUpload) {
-	err := s.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
-		res, err := tx.NewDelete().Model((*model.RegistryUpload)(nil)).Where("id = ?", up.ID).Exec(ctx)
-		if err != nil {
-			return err
-		}
-		if n, _ := res.RowsAffected(); n == 0 {
-			return nil // dropped concurrently, which queued the parts
-		}
-		return s.deletePrefixesLater(ctx, tx, uploadPrefix(repoID, up.ID))
-	})
+	res, err := s.db.NewDelete().Model((*model.RegistryUpload)(nil)).Where("id = ?", up.ID).Exec(ctx)
 	if err != nil {
 		s.log.Warn("registry: drop upload", "upload", up.ID, "err", err)
+		return
 	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return // dropped concurrently, which deletes the parts
+	}
+	s.regDeleteUploadParts(ctx, repoID, up.ID)
 }
 
 func (s *Server) regCancelUpload(w http.ResponseWriter, r *http.Request, t *regTarget, id string) *regErr {

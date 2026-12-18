@@ -57,7 +57,13 @@ user deleted it or retention expired it in the meantime; only a backup
 that takes longer than a day can miss one. Pending deletions are recorded
 in the database (the `blob_deletions` table), so a restored server carries
 them out when they're due. As a consequence, the space a deletion frees
-shows up on disk or in the S3 bucket up to a day later.
+shows up on disk or in the S3 bucket up to a day later. The parts of a
+container image upload that was cancelled, refused or abandoned are the
+exception: they're deleted at once, so they can't pile up past the
+registry quota. A backup taken while an image push is in progress may
+therefore restore that upload without some of its parts; the restored
+server discards it once it's idle, and the push has to be started again
+(which it would anyway, as the client's connection is long gone).
 
 The exception is a repository deleted while the backup runs: its git data
 may be missing from the archive. For a backup that is exact to the second,

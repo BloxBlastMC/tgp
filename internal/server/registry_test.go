@@ -546,11 +546,25 @@ func TestRegistryUploadLimits(t *testing.T) {
 	if res, body := e.raw("PATCH", locX, tok, chunk, nil); res.StatusCode != 202 {
 		t.Fatalf("upload within the quota: %d %s", res.StatusCode, body)
 	}
+	finance, err := e.srv.repos.Get(ctx, e.db, "finance")
+	if err != nil {
+		t.Fatal(err)
+	}
+	upX := e.regUploadRow(t, idX)
+	partX := uploadPartKey(finance.ID, upX.ID, 0, regPartIDs(upX)[0])
+	if !blobExists(t, e.srv, partX) {
+		t.Fatalf("part %s not stored", partX)
+	}
 	if res, body := e.raw("PATCH", locX, tok, chunk, nil); res.StatusCode != 403 || !strings.Contains(string(body), "larger than") {
 		t.Fatalf("upload over the quota: %d %s", res.StatusCode, body)
 	}
 	if !gone(idX) {
 		t.Fatal("refused upload kept")
+	}
+	// Its parts go at once, not after the grace period (they'd hold
+	// storage the quota no longer counts).
+	if blobExists(t, e.srv, partX) {
+		t.Fatal("refused upload's part kept")
 	}
 	// Uploads in progress together can't hold more than twice the quota.
 	locB, _ := start()
@@ -580,12 +594,8 @@ func TestRegistryUploadLimits(t *testing.T) {
 
 	// Deleting the repository deletes its uploads' parts, after the
 	// grace period.
-	repo, err := e.srv.repos.Get(ctx, e.db, "finance")
-	if err != nil {
-		t.Fatal(err)
-	}
 	up := e.regUploadRow(t, idA)
-	key := uploadPartKey(repo.ID, up.ID, 0, regPartIDs(up)[0])
+	key := uploadPartKey(finance.ID, up.ID, 0, regPartIDs(up)[0])
 	rc, err := e.srv.store.Get(ctx, key)
 	if err != nil {
 		t.Fatalf("part %s: %v", key, err)
@@ -875,10 +885,8 @@ func TestRegistryIdleUploads(t *testing.T) {
 	if n, _ := e.db.NewSelect().Model((*model.RegistryUpload)(nil)).Where("id = ?", idA).Count(ctx); n != 0 {
 		t.Fatal("idle upload kept")
 	}
-	if !blobExists(t, e.srv, partA) {
-		t.Fatal("idle upload's part deleted before the grace period")
-	}
-	purgeAfterGrace(t, e.srv)
+	// Its parts go at once, not after the grace period, so abandoned
+	// uploads can't hold storage past the quota.
 	if _, err := e.srv.store.Get(ctx, partA); !errors.Is(err, storage.ErrNotFound) {
 		t.Fatalf("idle upload's part kept: %v", err)
 	}

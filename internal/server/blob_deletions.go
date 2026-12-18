@@ -28,7 +28,9 @@ import (
 // generations), or prefixes named after an ID the database never hands
 // out again (see backup's id high-water marks, which keep that true across
 // a restore). Objects no committed row ever referenced (a failed upload's
-// leftovers) are deleted at once instead: no dump can refer to them.
+// leftovers) are deleted at once instead: no dump can refer to them. So
+// are registry upload parts, which would otherwise hold storage the quota
+// no longer counts (see regDeleteUploadParts).
 
 // blobDeleteGrace is how long a stored object outlives the rows that
 // referenced it.

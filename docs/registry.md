@@ -92,9 +92,8 @@ Garbage collection runs with the CI janitor, at most once a minute:
    deleted version) are released a day after they were last pushed or
    used, or after their version was deleted;
 5. blobs no image holds any more are deleted after an hour (their stored
-   copies, and the parts of finished or discarded uploads, are removed from
-   storage a day later, so backups taken meanwhile stay complete; see
-   [backup.md](backup.md));
+   copies are removed from storage a day later, so backups taken meanwhile
+   stay complete; see [backup.md](backup.md));
 6. images left with nothing in them disappear.
 
 The grace periods keep a push in progress (layers first, manifest last)
@@ -106,7 +105,8 @@ A repository can have at most 32 uploads in progress; more are refused with
 request has worked on for 15 minutes (an interrupted push) is discarded as
 soon as another upload to the repository starts, so it stops holding quota
 and an upload slot; a request streaming a long chunk keeps its upload
-active.
+active. The parts of a finished, cancelled, refused or discarded upload are
+removed from storage right away.
 
 ## Storage
 
