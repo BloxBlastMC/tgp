@@ -1,10 +1,14 @@
 package server
 
 import (
+	"context"
+	"errors"
 	"strings"
 	"testing"
 
 	"git.taile67276.ts.net/BloxBlast/tgp/internal/api/apigen"
+	"git.taile67276.ts.net/BloxBlast/tgp/internal/githook"
+	"git.taile67276.ts.net/BloxBlast/tgp/internal/model"
 )
 
 // prEnv: a repo "game" (README on main), an admin, maintainer "mia" and
@@ -571,5 +575,49 @@ func TestUnassignAndReviewerChangesDontHang(t *testing.T) {
 	}
 	if seen["review_requested"] != "tom" || seen["review_request_removed"] != "tom" || seen["unassigned"] != "mia" {
 		t.Fatalf("events: %v", seen)
+	}
+}
+
+// Hooks for successive pushes can finish out of order; the older push's
+// sync must not rewind the pull request's head.
+func TestStalePushSyncKeepsNewerHead(t *testing.T) {
+	p := newPREnv(t)
+	p.commit("feat", "f.txt", "1\n", "one")
+	p.mia.mustDo("POST", "/repos/game/pulls", map[string]any{"title": "Feature", "head": "feat", "base": "main"}, 201)
+	base := strings.TrimSpace(p.g.must(p.dir, "rev-parse", "HEAD"))
+	p.commit("feat", "f.txt", "2\n", "two")
+	x := strings.TrimSpace(p.g.must(p.dir, "rev-parse", "HEAD"))
+	p.commit("feat", "f.txt", "3\n", "three")
+	y := strings.TrimSpace(p.g.must(p.dir, "rev-parse", "HEAD"))
+	if got := p.pull(p.mia, 1).Head.Sha; got != y {
+		t.Fatalf("head %s, want %s", got, y)
+	}
+
+	repo := new(model.Repo)
+	if err := p.db.NewSelect().Model(repo).Where("name = ?", "game").Scan(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	stale := []githook.Update{{Ref: "refs/heads/feat", Old: base, New: x}}
+	if err := p.srv.syncPulls(context.Background(), repo, nil, stale); err != nil {
+		t.Fatal(err)
+	}
+	if got := p.pull(p.mia, 1).Head.Sha; got != y {
+		t.Fatalf("stale sync moved head to %s, want %s", got, y)
+	}
+
+	// setHead itself refuses to move a head that changed since it was read.
+	pr := new(model.PullRequest)
+	if err := p.db.NewSelect().Model(pr).Limit(1).Scan(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	pr.HeadSHA = x
+	if err := p.srv.setHead(context.Background(), p.srv.repos.Open(repo), pr, 1, nil, base, evPushed); !errors.Is(err, errHeadMoved) {
+		t.Fatalf("setHead from a stale head: %v", err)
+	}
+	if got := p.pull(p.mia, 1).Head.Sha; got != y {
+		t.Fatalf("head %s, want %s", got, y)
+	}
+	if got, err := p.srv.repos.Open(repo).RefCommit(context.Background(), pullRef(1)); err != nil || got != y {
+		t.Fatalf("pull ref %s (%v), want %s", got, err, y)
 	}
 }

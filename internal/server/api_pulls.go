@@ -1444,7 +1444,9 @@ func (a *api) UpdatePullBranch(ctx context.Context, req apigen.UpdatePullBranchR
 		return nil, err
 	}
 	old := pc.pr.HeadSHA
-	if err := a.s.setHead(ctx, pc.g, pc.pr, pc.issue.Number, user, commit, evBranchUpdated); err != nil {
+	// errHeadMoved means the stored head was stale; the sync below still
+	// moves it to the branch's tip.
+	if err := a.s.setHead(ctx, pc.g, pc.pr, pc.issue.Number, user, commit, evBranchUpdated); err != nil && !errors.Is(err, errHeadMoved) {
 		return nil, err
 	}
 	// Other pull requests from the same branch, and pushed_at.
