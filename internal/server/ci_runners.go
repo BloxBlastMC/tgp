@@ -614,7 +614,21 @@ func (a *api) UpdateRunner(ctx context.Context, req apigen.UpdateRunnerRequestOb
 			cols = append(cols, "name")
 		}
 	}
+	// repos: nil keeps the restriction, empty lifts it, names restrict.
+	// Lifting takes an explicit all_repos, so a client that filtered its
+	// list down to nothing doesn't open the runner to every repository.
 	repos := req.Body.Repos
+	switch all := req.Body.AllRepos; {
+	case all != nil && *all:
+		if repos != nil && len(*repos) > 0 {
+			return nil, apierr.Validation("all_repos conflicts with a list of repos").WithDetails(map[string]any{"field": "repos"})
+		}
+		repos = &[]string{}
+	case all != nil && (repos == nil || len(*repos) == 0):
+		return nil, apierr.Validation("all_repos: false needs the repos to restrict the runner to").WithDetails(map[string]any{"field": "repos"})
+	case repos != nil && len(*repos) == 0:
+		return nil, apierr.Validation("repos is empty; set all_repos: true to let the runner run jobs of every repository").WithDetails(map[string]any{"field": "repos"})
+	}
 	if repos != nil && len(*repos) > maxRunnerRepos {
 		return nil, apierr.Validation("a runner can be restricted to at most %d repositories", maxRunnerRepos).WithDetails(map[string]any{"field": "repos"})
 	}

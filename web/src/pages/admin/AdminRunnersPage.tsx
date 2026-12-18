@@ -60,12 +60,12 @@ export function AdminRunnersPage() {
     onSuccess: setToken,
   })
   const update = useMutation({
-    mutationFn: ({ id, ...body }: { id: number; disabled?: boolean; name?: string; repos?: string[] }) =>
+    mutationFn: ({ id, ...body }: { id: number; disabled?: boolean; name?: string; repos?: string[]; all_repos?: boolean }) =>
       unwrap(api.PATCH('/admin/runners/{id}', { params: { path: { id } }, body })),
     onSuccess: (r, v) => {
       if (v.disabled !== undefined) toast.success(v.disabled ? `Disabled ${r.name}` : `Enabled ${r.name}`)
       else if (v.name) toast.success(`Renamed to ${r.name}`)
-      else if (v.repos) toast.success(r.all_repos ? `${r.name} runs jobs of all repositories` : `${r.name} runs jobs of ${r.repos.join(', ')}`)
+      else if (v.repos || v.all_repos) toast.success(r.all_repos ? `${r.name} runs jobs of all repositories` : `${r.name} runs jobs of ${r.repos.join(', ')}`)
       refresh()
     },
   })
@@ -259,7 +259,9 @@ export function AdminRunnersPage() {
         <ReposDialog
           runner={restricting}
           onClose={() => setRestricting(null)}
-          onSave={(repos) => update.mutateAsync({ id: restricting.id, repos }).then(() => setRestricting(null))}
+          onSave={(repos) =>
+            update.mutateAsync({ id: restricting.id, ...(repos === 'all' ? { all_repos: true } : { repos }) }).then(() => setRestricting(null))
+          }
         />
       )}
       {renaming && <RenameDialog runner={renaming} onClose={() => setRenaming(null)} onSave={(name) => update.mutateAsync({ id: renaming.id, name }).then(() => setRenaming(null))} />}
@@ -338,7 +340,7 @@ function RunnerRepos({ runner }: { runner: Runner }) {
   )
 }
 
-function ReposDialog({ runner, onClose, onSave }: { runner: Runner; onClose: () => void; onSave: (repos: string[]) => Promise<unknown> }) {
+function ReposDialog({ runner, onClose, onSave }: { runner: Runner; onClose: () => void; onSave: (repos: string[] | 'all') => Promise<unknown> }) {
   const [all, setAll] = useState(runner.all_repos)
   const [repos, setRepos] = useState<string[]>(runner.repos)
   const [busy, setBusy] = useState(false)
@@ -362,7 +364,7 @@ function ReposDialog({ runner, onClose, onSave }: { runner: Runner; onClose: () 
             onClick={() => {
               setBusy(true)
               setError(null)
-              void onSave(all ? [] : repos)
+              void onSave(all ? 'all' : repos)
                 .catch(setError)
                 .finally(() => setBusy(false))
             }}

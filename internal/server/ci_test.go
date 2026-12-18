@@ -953,7 +953,12 @@ func TestCIRunnerRepoRestriction(t *testing.T) {
 
 	// An empty list lifts the restriction; then the vault job (and its
 	// secret) goes to the runner like before.
-	p.admin.mustDo("PATCH", path, map[string]any{"repos": []string{}}, 200).decode(t, &info)
+	// An empty list is refused rather than read as "all": lifting the
+	// restriction takes all_repos.
+	p.admin.mustDo("PATCH", path, map[string]any{"repos": []string{}}, 422)
+	p.admin.mustDo("PATCH", path, map[string]any{"all_repos": false}, 422)
+	p.admin.mustDo("PATCH", path, map[string]any{"all_repos": true, "repos": []string{"game"}}, 422)
+	p.admin.mustDo("PATCH", path, map[string]any{"all_repos": true}, 200).decode(t, &info)
 	if !info.AllRepos || len(info.Repos) != 0 {
 		t.Fatalf("unrestricted: %+v", info)
 	}

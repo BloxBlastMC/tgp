@@ -1215,7 +1215,8 @@ included.`,
 			}
 			switch {
 			case allRepos:
-				body.Repos = &[]string{}
+				t := true
+				body.AllRepos = &t
 			case cmd.Flags().Changed("repos"):
 				list := splitList(repos)
 				if len(list) == 0 {
@@ -1223,7 +1224,7 @@ included.`,
 				}
 				body.Repos = &list
 			}
-			if body.Name == nil && body.Disabled == nil && body.Repos == nil {
+			if body.Name == nil && body.Disabled == nil && body.Repos == nil && body.AllRepos == nil {
 				return usageErr("nothing to change; use --name, --disable, --enable, --repos or --all-repos")
 			}
 			c, err := a.client()
@@ -1242,7 +1243,7 @@ included.`,
 				if _, err := fmt.Fprintf(w, "%s Runner %s is %s\n", a.io.SuccessIcon(), rn.Name, rn.Status); err != nil {
 					return err
 				}
-				if body.Repos == nil {
+				if body.Repos == nil && body.AllRepos == nil {
 					return nil
 				}
 				_, err := fmt.Fprintf(w, "Runs jobs of: %s\n", runnerRepos(rn, ", "))

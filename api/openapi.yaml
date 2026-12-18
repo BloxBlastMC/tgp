@@ -1818,13 +1818,18 @@ paths:
               properties:
                 disabled: { type: boolean }
                 name: { type: string }
+                all_repos:
+                  type: boolean
+                  description: >-
+                    true lifts the repository restriction, so the runner runs jobs of all repositories
+                    (repos must then be omitted or empty).
                 repos:
                   type: array
                   maxItems: 1000
                   items: { type: string }
                   description: >-
-                    Restrict the runner to these repositories (names); an empty array lifts the restriction
-                    so it runs jobs of all repositories. Omit to keep the current setting.
+                    Restrict the runner to these repositories (names; at least one). Omit both repos and
+                    all_repos to keep the current setting.
       responses:
         "200":
           description: Runner

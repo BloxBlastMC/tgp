@@ -6792,7 +6792,9 @@ export interface operations {
                 "application/json": {
                     disabled?: boolean;
                     name?: string;
-                    /** @description Restrict the runner to these repositories (names); an empty array lifts the restriction so it runs jobs of all repositories. Omit to keep the current setting. */
+                    /** @description true lifts the repository restriction, so the runner runs jobs of all repositories (repos must then be omitted or empty). */
+                    all_repos?: boolean;
+                    /** @description Restrict the runner to these repositories (names; at least one). Omit both repos and all_repos to keep the current setting. */
                     repos?: string[];
                 };
             };
