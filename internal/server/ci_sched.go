@@ -221,6 +221,10 @@ func (s *Server) jobSpec(ctx context.Context, tx bun.IDB, j *model.Job, token st
 		env["GITHUB_"+name] = str(key)
 		env["TGP_"+name] = str(key)
 	}
+	// tgp commands in the job use TGP_TOKEN only for TGP_HOST.
+	if u := str("server_url"); u != "" {
+		env["TGP_HOST"] = u
+	}
 	spec := &runnerapi.JobSpec{
 		ID: j.ID, RunID: run.ID, RunNumber: run.Number, Attempt: run.Attempt, Repo: repo.Name, Workflow: run.WorkflowName,
 		JobKey: j.Key, Name: j.Name, Image: j.Image, Host: j.Host, Trusted: j.Trusted,

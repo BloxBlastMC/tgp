@@ -403,6 +403,8 @@ Steps also get `CI=true` and `TGP_*` / `GITHUB_*` variables (`SHA`, `REF`,
 `WORKSPACE`), plus `RUNNER_TEMP` and `RUNNER_OS`, and:
 
 - `TGP_TOKEN`: the [job token](#job-tokens) (also `${{ tgp.token }}`);
+- `TGP_HOST`: the server's URL, so `tgp` commands in the job use the job
+  token (the CLI sends `TGP_TOKEN` only to `TGP_HOST`);
 - `TGP_REGISTRY`: the container registry's host, e.g. `git.example.com`
   (`${{ tgp.registry }}`);
 - `TGP_IMAGE`: the repository's image path, e.g.

@@ -271,7 +271,8 @@ jobs:
 	if j3.Git.URL != "/game.git" || j3.Git.SHA != r.HeadSha || !strings.HasPrefix(j3.Git.Token, runnerapi.JobTokenPrefix) {
 		t.Fatalf("git source: %+v", j3.Git)
 	}
-	if j3.Env["GITHUB_REPOSITORY"] != "game" || j3.Env["TGP_RUN_NUMBER"] != "1" || j3.Env["GITHUB_REF_NAME"] != "main" {
+	if j3.Env["GITHUB_REPOSITORY"] != "game" || j3.Env["TGP_RUN_NUMBER"] != "1" || j3.Env["GITHUB_REF_NAME"] != "main" ||
+		j3.Env["TGP_HOST"] == "" || j3.Env["TGP_HOST"] != j3.Env["TGP_SERVER_URL"] {
 		t.Fatalf("env: %v", j3.Env)
 	}
 	// The admin view shows the busy runner and its job.
