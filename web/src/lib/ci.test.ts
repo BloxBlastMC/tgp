@@ -17,6 +17,7 @@ import {
   linesByStep,
   parseAnsi,
   refLabel,
+  runnerRepoAccess,
   statusKind,
   stripAnsi,
   validateRunList,
@@ -181,5 +182,18 @@ describe('stopLogPolling', () => {
     expect(stopLogPolling(false, 0)).toBe(false)
     expect(stopLogPolling(false, finishedLogMaxStalls - 1)).toBe(false)
     expect(stopLogPolling(false, finishedLogMaxStalls)).toBe(true)
+  })
+})
+
+describe('runnerRepoAccess', () => {
+  it('describes unrestricted, restricted and emptied runners', () => {
+    expect(runnerRepoAccess({ all_repos: true, repos: [], host_mode: 'off' })).toEqual({ kind: 'all', repos: [], unrestrictedHost: false })
+    expect(runnerRepoAccess({ all_repos: true, repos: [] })).toEqual({ kind: 'all', repos: [], unrestrictedHost: false })
+    expect(runnerRepoAccess({ all_repos: false, repos: ['game'], host_mode: 'trusted' })).toEqual({ kind: 'some', repos: ['game'], unrestrictedHost: false })
+    expect(runnerRepoAccess({ all_repos: false, repos: [], host_mode: 'all' })).toEqual({ kind: 'none', repos: [], unrestrictedHost: false })
+  })
+  it('flags host runners that run every repository', () => {
+    expect(runnerRepoAccess({ all_repos: true, repos: [], host_mode: 'trusted' }).unrestrictedHost).toBe(true)
+    expect(runnerRepoAccess({ all_repos: true, repos: [], host_mode: 'all' }).unrestrictedHost).toBe(true)
   })
 })

@@ -360,3 +360,20 @@ export function stepMatch(current: number, delta: number, count: number): number
 export function logText(lines: LogLine[], timestamps = true): string {
   return lines.map((l) => (timestamps ? `${l.t} ${stripAnsi(l.text)}` : stripAnsi(l.text))).join('\n') + (lines.length ? '\n' : '')
 }
+
+// ---- runners ----
+
+export type RunnerRepoAccess = {
+  /** all: unrestricted; some: restricted to `repos`; none: restricted, but its repositories were deleted. */
+  kind: 'all' | 'some' | 'none'
+  repos: string[]
+  /** Runs host jobs for every repository: a host job can take the runner's token and receive other repositories' jobs. */
+  unrestrictedHost: boolean
+}
+
+/** Which repositories' jobs a runner runs. */
+export function runnerRepoAccess(r: Pick<Schemas['Runner'], 'all_repos' | 'repos' | 'host_mode'>): RunnerRepoAccess {
+  const host = r.host_mode === 'trusted' || r.host_mode === 'all'
+  if (r.all_repos) return { kind: 'all', repos: [], unrestrictedHost: host }
+  return { kind: r.repos.length ? 'some' : 'none', repos: r.repos, unrestrictedHost: false }
+}
