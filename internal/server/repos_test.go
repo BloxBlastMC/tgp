@@ -1,6 +1,8 @@
 package server
 
 import (
+	"context"
+	"errors"
 	"net/http"
 	"net/url"
 	"os"
@@ -10,6 +12,7 @@ import (
 	"testing"
 
 	"git.taile67276.ts.net/BloxBlast/tgp/internal/api/apigen"
+	"git.taile67276.ts.net/BloxBlast/tgp/internal/apierr"
 )
 
 // gitClient runs the real git CLI against the test server.
@@ -361,5 +364,39 @@ func TestCreateRepoKeepsExistingStorage(t *testing.T) {
 	// The name is free again for a create once the directory is gone.
 	if r := admin.do("GET", "/repos/Orphan", nil); r.status != 404 {
 		t.Fatalf("record left behind: %d", r.status)
+	}
+}
+
+// A delete or rename that loaded a repository before it was renamed (and
+// another one created at its old name) must not touch the new one's storage.
+func TestStaleRepoDeleteAndRename(t *testing.T) {
+	e := newEnv(t)
+	admin, _ := e.setup()
+	ctx := context.Background()
+	admin.mustDo("POST", "/repos", map[string]any{"name": "alpha", "auto_init": true}, 201)
+	stale, err := e.srv.repos.Get(ctx, e.db, "alpha")
+	if err != nil {
+		t.Fatal(err)
+	}
+	staleCopy := *stale
+	admin.mustDo("PATCH", "/repos/alpha", map[string]any{"name": "beta"}, 200)
+	admin.mustDo("POST", "/repos", map[string]any{"name": "alpha", "auto_init": true}, 201)
+
+	var ae *apierr.Error
+	if err := e.srv.repos.Delete(ctx, stale); !errors.As(err, &ae) || ae.Status != 409 {
+		t.Fatalf("stale delete: %v", err)
+	}
+	if err := e.srv.repos.Rename(ctx, &staleCopy, "gamma"); !errors.As(err, &ae) || ae.Status != 409 {
+		t.Fatalf("stale rename: %v", err)
+	}
+	for _, name := range []string{"alpha", "beta"} {
+		admin.mustDo("GET", "/repos/"+name, nil, 200)
+		if _, err := os.Stat(filepath.Join(e.srv.cfg.Repos.Root, name+".git", "HEAD")); err != nil {
+			t.Fatalf("%s's storage: %v", name, err)
+		}
+	}
+	admin.mustDo("GET", "/repos/gamma", nil, 404)
+	if _, err := os.Stat(filepath.Join(e.srv.cfg.Repos.Root, "gamma.git")); !os.IsNotExist(err) {
+		t.Fatalf("gamma.git: %v", err)
 	}
 }

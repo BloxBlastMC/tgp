@@ -212,8 +212,15 @@ func (s *Store) Rename(ctx context.Context, r *model.Repo, newName string) error
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if strings.EqualFold(newName, r.Name) {
+		res, err := s.DB.NewUpdate().Model((*model.Repo)(nil)).Set("name = ?", newName).
+			Where("id = ? AND lower_name = ?", r.ID, strings.ToLower(r.Name)).Exec(ctx)
+		if err := changedUnderneath(res, err); err != nil {
+			return err
+		}
 		r.Name = newName
-		_, err := s.DB.NewUpdate().Model(r).Column("name").WherePK().Exec(ctx)
+		return nil
+	}
+	if err := s.stillNamed(ctx, r); err != nil {
 		return err
 	}
 	exists, err := s.DB.NewSelect().Model((*model.Repo)(nil)).Where("lower_name = ?", strings.ToLower(newName)).Exists(ctx)
@@ -231,7 +238,9 @@ func (s *Store) Rename(ctx context.Context, r *model.Repo, newName string) error
 		return fmt.Errorf("move repository storage: %w", err)
 	}
 	r.UpdatedAt = time.Now().UTC()
-	if _, err := s.DB.NewUpdate().Model(r).Column("name", "lower_name", "updated_at").WherePK().Exec(ctx); err != nil {
+	res, err := s.DB.NewUpdate().Model(r).Column("name", "lower_name", "updated_at").
+		Where("id = ? AND lower_name = ?", r.ID, strings.ToLower(oldName)).Exec(ctx)
+	if err := changedUnderneath(res, err); err != nil {
 		_ = git.RenameDir(s.Path(r), oldPath)
 		r.Name, r.LowerName = oldName, oldLower
 		return err
@@ -243,8 +252,50 @@ func (s *Store) Rename(ctx context.Context, r *model.Repo, newName string) error
 func (s *Store) Delete(ctx context.Context, r *model.Repo) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if _, err := s.DB.NewDelete().Model(r).WherePK().Exec(ctx); err != nil {
+	// Only if the row still has the name r was loaded with: storage is
+	// found by name, and if the repository was renamed meanwhile another
+	// one may live at the old name now.
+	res, err := s.DB.NewDelete().Model((*model.Repo)(nil)).
+		Where("id = ? AND lower_name = ?", r.ID, strings.ToLower(r.Name)).Exec(ctx)
+	if err := changedUnderneath(res, err); err != nil {
 		return err
 	}
 	return os.RemoveAll(s.Path(r))
+}
+
+// stillNamed checks that r's row still has the name r was loaded with.
+func (s *Store) stillNamed(ctx context.Context, r *model.Repo) error {
+	var name string
+	err := s.DB.NewSelect().Model((*model.Repo)(nil)).Column("name").Where("id = ?", r.ID).Scan(ctx, &name)
+	if errors.Is(err, sql.ErrNoRows) {
+		return apierr.NotFound("repository %q no longer exists", r.Name)
+	}
+	if err != nil {
+		return err
+	}
+	if !strings.EqualFold(name, r.Name) {
+		return errRenamed(r.Name)
+	}
+	return nil
+}
+
+// changedUnderneath turns a conditional update of a repository row that
+// matched nothing into a conflict.
+func changedUnderneath(res sql.Result, err error) error {
+	if err != nil {
+		return err
+	}
+	if n, err := res.RowsAffected(); err != nil {
+		return err
+	} else if n == 0 {
+		return errRenamed("")
+	}
+	return nil
+}
+
+func errRenamed(name string) error {
+	if name == "" {
+		return apierr.Conflict("the repository was renamed or deleted meanwhile; reload and try again")
+	}
+	return apierr.Conflict("repository %q was renamed or deleted meanwhile; reload and try again", name)
 }
