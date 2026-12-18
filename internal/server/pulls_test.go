@@ -492,3 +492,52 @@ func TestPushWithoutBaseURL(t *testing.T) {
 		t.Fatalf("push output:\n%s", out)
 	}
 }
+
+// Retargeting a pull request onto a protected branch dismisses approvals
+// given for the old base: the new base's diff may include unreviewed work.
+func TestBaseChangeDismissesApprovals(t *testing.T) {
+	p := newPREnv(t)
+	p.g.must(p.dir, "checkout", "-q", "-b", "dev")
+	p.g.must(p.dir, "push", "-q", "origin", "dev")
+	p.commit("feat", "f.txt", "x\n", "feature")
+	p.mia.mustDo("POST", "/repos/game/pulls", map[string]any{"title": "Feature", "head": "feat", "base": "dev"}, 201)
+	p.admin.mustDo("POST", "/repos/game/protections", map[string]any{"pattern": "main"}, 201)
+	p.tom.mustDo("POST", "/repos/game/pulls/1/reviews", map[string]any{"state": "approve"}, 201)
+	if pr := p.pull(p.mia, 1); pr.Reviewers[0].State != "approved" {
+		t.Fatalf("before retarget: %+v", pr.Reviewers)
+	}
+	p.mia.mustDo("PATCH", "/repos/game/pulls/1", map[string]any{"base": "main"}, 200)
+	pr := p.pull(p.mia, 1)
+	if len(pr.Reviewers) != 1 || pr.Reviewers[0].State != "dismissed" {
+		t.Fatalf("approval survived retarget onto protected main: %+v", pr.Reviewers)
+	}
+	if blockerCodes(pr) != "approvals" {
+		t.Fatalf("blockers after retarget: %s", blockerCodes(pr))
+	}
+}
+
+func TestDismissReview(t *testing.T) {
+	p := newPREnv(t)
+	p.commit("feat", "f.txt", "x\n", "feature")
+	p.mia.mustDo("POST", "/repos/game/pulls", map[string]any{"title": "Feature", "head": "feat", "base": "main"}, 201)
+	var rev apigen.Review
+	p.tom.mustDo("POST", "/repos/game/pulls/1/reviews", map[string]any{"state": "approve"}, 201).decode(t, &rev)
+	p.mia.mustDo("POST", "/repos/game/pulls/1/reviews/"+itoa(rev.Id)+"/dismiss", map[string]any{"message": "outdated"}, 200)
+	if pr := p.pull(p.mia, 1); pr.Reviewers[0].State != "dismissed" {
+		t.Fatalf("after dismissal: %+v", pr.Reviewers)
+	}
+	var items []apigen.TimelineItem
+	p.mia.mustDo("GET", "/repos/game/pulls/1/timeline", nil, 200).decode(t, &items)
+	found := false
+	for _, it := range items {
+		if it.Event != nil && string(it.Event.Type) == "review_dismissed" {
+			found = true
+			if it.Event.Data["reviewer"] != "tom" {
+				t.Fatalf("dismissal event: %+v", it.Event)
+			}
+		}
+	}
+	if !found {
+		t.Fatal("no review_dismissed event in the timeline")
+	}
+}
