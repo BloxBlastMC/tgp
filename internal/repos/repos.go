@@ -51,6 +51,10 @@ type Store struct {
 	DB   bun.IDB
 	Git  *git.Git
 	Root string
+	// BeforeDelete, if set, runs in the transaction that deletes a
+	// repository's row, before the delete (and its cascades) take any row
+	// locks. The server takes the repository's CI lock there.
+	BeforeDelete func(ctx context.Context, tx bun.Tx, repoID int64) error
 
 	// mu serialises create, rename and delete, which each change a
 	// database record and a directory, so they can't interleave (a create
@@ -255,9 +259,17 @@ func (s *Store) Delete(ctx context.Context, r *model.Repo) error {
 	// Only if the row still has the name r was loaded with: storage is
 	// found by name, and if the repository was renamed meanwhile another
 	// one may live at the old name now.
-	res, err := s.DB.NewDelete().Model((*model.Repo)(nil)).
-		Where("id = ? AND lower_name = ?", r.ID, strings.ToLower(r.Name)).Exec(ctx)
-	if err := changedUnderneath(res, err); err != nil {
+	err := s.DB.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+		if s.BeforeDelete != nil {
+			if err := s.BeforeDelete(ctx, tx, r.ID); err != nil {
+				return err
+			}
+		}
+		res, err := tx.NewDelete().Model((*model.Repo)(nil)).
+			Where("id = ? AND lower_name = ?", r.ID, strings.ToLower(r.Name)).Exec(ctx)
+		return changedUnderneath(res, err)
+	})
+	if err != nil {
 		return err
 	}
 	return os.RemoveAll(s.Path(r))

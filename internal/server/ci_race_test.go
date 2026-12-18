@@ -209,6 +209,8 @@ func TestCITransitionsTakeRepoLock(t *testing.T) {
 	if err := p.db.NewSelect().Model(&job).Where("id = ?", j2).Scan(t.Context()); err != nil || job.Status != model.JobCompleted {
 		t.Fatalf("janitor: %s %v", job.Status, err)
 	}
+	// Deleting the repository cascades through its CI rows.
+	took("deleting the repository", func() { p.admin.mustDo("DELETE", "/repos/game", nil, 204) })
 }
 
 // Two re-runs that both read finished attempt 1 used to both write attempt

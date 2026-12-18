@@ -18,6 +18,7 @@ import (
 
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
+	"github.com/uptrace/bun"
 
 	"git.taile67276.ts.net/BloxBlast/tgp/internal/api/apigen"
 	"git.taile67276.ts.net/BloxBlast/tgp/internal/apierr"
@@ -114,6 +115,9 @@ func New(o Options) *Server {
 	}
 	s.draining, s.startDrainFn = context.WithCancel(context.Background())
 	s.repos = &repos.Store{DB: o.DB, Git: o.Git, Root: o.Config.Repos.Root}
+	// Deleting a repository cascades through its CI rows: take its CI lock
+	// first, like every other CI transition (see lockCIRepo).
+	s.repos.BeforeDelete = func(ctx context.Context, tx bun.Tx, repoID int64) error { return s.lockCIRepo(ctx, tx, repoID) }
 	s.store = o.Storage
 	if s.store == nil {
 		p := o.Config.Storage.Local.Path
