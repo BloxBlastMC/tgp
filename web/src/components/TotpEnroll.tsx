@@ -100,12 +100,13 @@ export function RecoveryCodes({ codes, onDone }: { codes: string[]; onDone: () =
   const [saved, setSaved] = useState(false)
   const [copied, copy] = useCopy()
   const download = () => {
-    const blob = new Blob([codes.join('\n') + '\n'], { type: 'text/plain' })
+    const url = URL.createObjectURL(new Blob([codes.join('\n') + '\n'], { type: 'text/plain' }))
     const a = document.createElement('a')
-    a.href = URL.createObjectURL(blob)
+    a.href = url
     a.download = 'tgp-recovery-codes.txt'
     a.click()
-    URL.revokeObjectURL(a.href)
+    // Revoking in the same tick can cancel the download (Safari).
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000)
     setSaved(true)
   }
   return (
