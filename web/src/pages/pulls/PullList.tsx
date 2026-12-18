@@ -13,17 +13,6 @@ export const pullStates: { value: PullState; label: string }[] = [
   { value: 'all', label: 'All' },
 ]
 
-export type PullListSearch = { state?: PullState; q?: string; page?: number }
-
-export function validatePullList(s: Record<string, unknown>): PullListSearch {
-  const out: PullListSearch = {}
-  if (typeof s.state === 'string' && ['open', 'closed', 'merged', 'all'].includes(s.state)) out.state = s.state as PullState
-  if (typeof s.q === 'string' && s.q) out.q = s.q
-  const p = Number(s.page)
-  if (Number.isInteger(p) && p > 1) out.page = p
-  return out
-}
-
 /** @deprecated use SegmentedControl */
 export const Segmented = SegmentedControl
 

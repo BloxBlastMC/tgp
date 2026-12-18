@@ -20,5 +20,14 @@ export default defineConfig({
     outDir: 'dist',
     emptyOutDir: true,
     sourcemap: false,
+    rolldownOptions: {
+      output: {
+        codeSplitting: {
+          // React and TanStack change far less often than the app: keep them
+          // in their own chunk so browsers keep it cached across releases.
+          groups: [{ name: 'vendor', test: /[\\/]node_modules[\\/](react|react-dom|scheduler|@tanstack[\\/][^\\/]+)[\\/]/ }],
+        },
+      },
+    },
   },
 })

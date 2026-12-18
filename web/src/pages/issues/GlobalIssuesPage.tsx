@@ -6,16 +6,7 @@ import { myIssuesQuery, type MyIssuesFilter } from '../../api/queries'
 import { EmptyState, Page } from '../../components/Page'
 import { ErrorState, FilterBar, SearchInput, SegmentedControl, SkeletonRows } from '../../components/ui'
 import { IssueRows } from './IssueList'
-
-type State = 'open' | 'closed' | 'all'
-export type GlobalIssuesSearch = { filter?: MyIssuesFilter; state?: State }
-
-export function validateGlobalIssues(s: Record<string, unknown>): GlobalIssuesSearch {
-  const out: GlobalIssuesSearch = {}
-  if (s.filter === 'created' || s.filter === 'all') out.filter = s.filter
-  if (s.state === 'closed' || s.state === 'all') out.state = s.state
-  return out
-}
+import type { GlobalIssuesSearch, IssueStateFilter as State } from './search'
 
 const filters: { value: MyIssuesFilter; label: string }[] = [
   { value: 'assigned', label: 'Assigned to me' },

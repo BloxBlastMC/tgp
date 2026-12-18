@@ -1,66 +1,100 @@
 import { type QueryClient, useQuery } from '@tanstack/react-query'
-import { createRootRouteWithContext, createRoute, createRouter, Outlet, redirect, useRouter, type ErrorComponentProps } from '@tanstack/react-router'
+import {
+  createRootRouteWithContext,
+  createRoute,
+  createRouter,
+  lazyRouteComponent,
+  Outlet,
+  redirect,
+  useRouter,
+  type ErrorComponentProps,
+} from '@tanstack/react-router'
 import { FileQuestion, Menu as MenuIcon, RefreshCw } from 'lucide-react'
 import { useCallback, useState } from 'react'
 import { metaQuery, sessionQuery } from '../api/queries'
 import { CommandPalette, shortcutGroups } from '../components/CommandPalette'
 import { EmptyState, Page } from '../components/Page'
 import { Sidebar } from '../components/Sidebar'
-import { Button, ButtonLink, Dialog, ErrorState, IconButton, Kbd } from '../components/ui'
-import { isChunkLoadError } from '../lib/chunks'
+import { Button, ButtonLink, Dialog, ErrorState, IconButton, Kbd, PageSkeleton } from '../components/ui'
 import { modKey, useCommands } from '../lib/commands'
 import { HomePage } from '../pages/home/HomePage'
-import { AdminAuditPage } from '../pages/admin/AdminAuditPage'
-import { AdminLayout } from '../pages/admin/AdminLayout'
-import { AdminOrgPage } from '../pages/admin/AdminOrgPage'
-import { AdminUsersPage } from '../pages/admin/AdminUsersPage'
-import { ChangePasswordPage } from '../pages/ChangePasswordPage'
 import { LoginPage } from '../pages/LoginPage'
-import { SettingsPage } from '../pages/settings/SettingsPage'
-import { SetupPage } from '../pages/SetupPage'
-import { BlamePage } from '../pages/repos/BlamePage'
-import { BlobPage } from '../pages/repos/BlobPage'
-import { BranchesPage } from '../pages/repos/BranchesPage'
-import { CodePage } from '../pages/repos/CodePage'
-import { CommitPage } from '../pages/repos/CommitPage'
-import { CommitsPage } from '../pages/repos/CommitsPage'
 import { RepoLayout } from '../pages/repos/RepoLayout'
-import { RepoAccessPage, RepoDangerPage, RepoProtectionPage, RepoSecretsPage, RepoSettingsPage } from '../pages/repos/RepoSettingsPage'
-import { ReposPage } from '../pages/repos/ReposPage'
 import { validateCommits, validateRefPath } from '../pages/repos/search'
-import { ComparePage } from '../pages/pulls/ComparePage'
-import { GlobalPullsPage, validateGlobalPulls } from '../pages/pulls/GlobalPullsPage'
-import { validatePullList } from '../pages/pulls/PullList'
-import { PullPage, validatePull } from '../pages/pulls/PullPage'
-import { RepoPullsPage } from '../pages/pulls/RepoPullsPage'
-import { GlobalIssuesPage, validateGlobalIssues } from '../pages/issues/GlobalIssuesPage'
-import { IssuePage } from '../pages/issues/IssuePage'
-import { LabelsPage } from '../pages/issues/LabelsPage'
-import { MilestonesPage, validateMilestones } from '../pages/issues/MilestonesPage'
-import { NewIssuePage } from '../pages/issues/NewIssuePage'
-import { RepoIssuesPage } from '../pages/issues/RepoIssuesPage'
+import { validateGlobalIssues, validateMilestones } from '../pages/issues/search'
+import { validateGlobalPulls, validatePull, validatePullList } from '../pages/pulls/search'
+import { validateCaches, validateGlobalRuns } from '../pages/ci/search'
+import { validatePackageImage } from '../pages/packages/search'
+import { validateReleases } from '../pages/releases/search'
 import { validateIssueList } from '../lib/issues'
 import { validateRunList, validateRunPage } from '../lib/ci'
-import { RepoRunsPage } from '../pages/ci/RepoRunsPage'
-import { RunPage } from '../pages/ci/RunPage'
-import { GlobalRunsPage, validateGlobalRuns } from '../pages/ci/GlobalRunsPage'
-import { AdminRunnersPage } from '../pages/admin/AdminRunnersPage'
-import { AdminRegistryPage } from '../pages/admin/AdminRegistryPage'
-import { PackageImagePage, validatePackageImage } from '../pages/packages/PackageImagePage'
-import { PackagesPage } from '../pages/packages/PackagesPage'
-import { AdminCIPage } from '../pages/admin/AdminCIPage'
-import { AdminHealthPage } from '../pages/admin/AdminHealthPage'
-import { CachesPage, validateCaches } from '../pages/ci/CachesPage'
-import { ReleaseDetailPage, ReleasesPage, validateReleases } from '../pages/releases/ReleasesPage'
-import { EditReleasePage, NewReleasePage } from '../pages/releases/ReleaseFormPage'
-import {
-  AdminNewWebhookPage,
-  AdminWebhookPage,
-  AdminWebhooksPage,
-  RepoNewWebhookPage,
-  RepoWebhookPage,
-  RepoWebhooksPage,
-} from '../pages/webhooks/WebhookPages'
+import { isChunkLoadError } from '../lib/chunks'
+
+// Everything but the login page, home page, the shell and the repository
+// layout loads on demand, each page (or group of related pages) in its own
+// chunk. Search-param validators live in small separate modules so importing
+// them here doesn't pull the pages back into the main bundle.
+const SetupPage = lazyRouteComponent(() => import('../pages/SetupPage'), 'SetupPage')
+const ChangePasswordPage = lazyRouteComponent(() => import('../pages/ChangePasswordPage'), 'ChangePasswordPage')
+const SettingsPage = lazyRouteComponent(() => import('../pages/settings/SettingsPage'), 'SettingsPage')
+
+const ReposPage = lazyRouteComponent(() => import('../pages/repos/ReposPage'), 'ReposPage')
+const CodePage = lazyRouteComponent(() => import('../pages/repos/CodePage'), 'CodePage')
+const BlobPage = lazyRouteComponent(() => import('../pages/repos/BlobPage'), 'BlobPage')
+const BlamePage = lazyRouteComponent(() => import('../pages/repos/BlamePage'), 'BlamePage')
+const CommitsPage = lazyRouteComponent(() => import('../pages/repos/CommitsPage'), 'CommitsPage')
+const CommitPage = lazyRouteComponent(() => import('../pages/repos/CommitPage'), 'CommitPage')
+const BranchesPage = lazyRouteComponent(() => import('../pages/repos/BranchesPage'), 'BranchesPage')
+const repoSettings = () => import('../pages/repos/RepoSettingsPage')
+const RepoSettingsPage = lazyRouteComponent(repoSettings, 'RepoSettingsPage')
+const RepoProtectionPage = lazyRouteComponent(repoSettings, 'RepoProtectionPage')
+const RepoSecretsPage = lazyRouteComponent(repoSettings, 'RepoSecretsPage')
+const RepoAccessPage = lazyRouteComponent(repoSettings, 'RepoAccessPage')
+const RepoDangerPage = lazyRouteComponent(repoSettings, 'RepoDangerPage')
+
+const GlobalIssuesPage = lazyRouteComponent(() => import('../pages/issues/GlobalIssuesPage'), 'GlobalIssuesPage')
+const RepoIssuesPage = lazyRouteComponent(() => import('../pages/issues/RepoIssuesPage'), 'RepoIssuesPage')
+const NewIssuePage = lazyRouteComponent(() => import('../pages/issues/NewIssuePage'), 'NewIssuePage')
+const IssuePage = lazyRouteComponent(() => import('../pages/issues/IssuePage'), 'IssuePage')
+const LabelsPage = lazyRouteComponent(() => import('../pages/issues/LabelsPage'), 'LabelsPage')
+const MilestonesPage = lazyRouteComponent(() => import('../pages/issues/MilestonesPage'), 'MilestonesPage')
+
+const GlobalPullsPage = lazyRouteComponent(() => import('../pages/pulls/GlobalPullsPage'), 'GlobalPullsPage')
+const RepoPullsPage = lazyRouteComponent(() => import('../pages/pulls/RepoPullsPage'), 'RepoPullsPage')
+const PullPage = lazyRouteComponent(() => import('../pages/pulls/PullPage'), 'PullPage')
+const ComparePage = lazyRouteComponent(() => import('../pages/pulls/ComparePage'), 'ComparePage')
+
+const GlobalRunsPage = lazyRouteComponent(() => import('../pages/ci/GlobalRunsPage'), 'GlobalRunsPage')
+const RepoRunsPage = lazyRouteComponent(() => import('../pages/ci/RepoRunsPage'), 'RepoRunsPage')
+const RunPage = lazyRouteComponent(() => import('../pages/ci/RunPage'), 'RunPage')
+const CachesPage = lazyRouteComponent(() => import('../pages/ci/CachesPage'), 'CachesPage')
+
+const PackagesPage = lazyRouteComponent(() => import('../pages/packages/PackagesPage'), 'PackagesPage')
+const PackageImagePage = lazyRouteComponent(() => import('../pages/packages/PackageImagePage'), 'PackageImagePage')
+
+const releasesPages = () => import('../pages/releases/ReleasesPage')
+const ReleasesPage = lazyRouteComponent(releasesPages, 'ReleasesPage')
+const ReleaseDetailPage = lazyRouteComponent(releasesPages, 'ReleaseDetailPage')
+const releaseForm = () => import('../pages/releases/ReleaseFormPage')
+const NewReleasePage = lazyRouteComponent(releaseForm, 'NewReleasePage')
+const EditReleasePage = lazyRouteComponent(releaseForm, 'EditReleasePage')
+
+const webhookPages = () => import('../pages/webhooks/WebhookPages')
+const RepoWebhooksPage = lazyRouteComponent(webhookPages, 'RepoWebhooksPage')
+const RepoNewWebhookPage = lazyRouteComponent(webhookPages, 'RepoNewWebhookPage')
+const RepoWebhookPage = lazyRouteComponent(webhookPages, 'RepoWebhookPage')
+const AdminWebhooksPage = lazyRouteComponent(webhookPages, 'AdminWebhooksPage')
+const AdminNewWebhookPage = lazyRouteComponent(webhookPages, 'AdminNewWebhookPage')
+const AdminWebhookPage = lazyRouteComponent(webhookPages, 'AdminWebhookPage')
+
+const AdminLayout = lazyRouteComponent(() => import('../pages/admin/AdminLayout'), 'AdminLayout')
+const AdminUsersPage = lazyRouteComponent(() => import('../pages/admin/AdminUsersPage'), 'AdminUsersPage')
+const AdminHealthPage = lazyRouteComponent(() => import('../pages/admin/AdminHealthPage'), 'AdminHealthPage')
+const AdminOrgPage = lazyRouteComponent(() => import('../pages/admin/AdminOrgPage'), 'AdminOrgPage')
+const AdminRunnersPage = lazyRouteComponent(() => import('../pages/admin/AdminRunnersPage'), 'AdminRunnersPage')
+const AdminCIPage = lazyRouteComponent(() => import('../pages/admin/AdminCIPage'), 'AdminCIPage')
+const AdminRegistryPage = lazyRouteComponent(() => import('../pages/admin/AdminRegistryPage'), 'AdminRegistryPage')
+const AdminAuditPage = lazyRouteComponent(() => import('../pages/admin/AdminAuditPage'), 'AdminAuditPage')
 
 type RouterContext = { queryClient: QueryClient }
 
@@ -336,6 +370,8 @@ export function makeRouter(queryClient: QueryClient) {
     defaultPreload: 'intent',
     defaultPreloadStaleTime: 0,
     defaultErrorComponent: RouteError,
+    // Shown if a page's code (or its route checks) takes a while to load.
+    defaultPendingComponent: () => <PageSkeleton />,
   })
 }
 

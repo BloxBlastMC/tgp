@@ -10,10 +10,6 @@ import { canWrite as canWritePerm } from '../../lib/permissions'
 import { useRepoName } from '../repos/RepoLayout'
 import { CommandSnippet, registryHost } from './PackagesPage'
 
-export function validatePackageImage(s: Record<string, unknown>): { name?: string } {
-  return typeof s.name === 'string' && s.name ? { name: s.name } : {}
-}
-
 export function PackageImagePage() {
   const repo = useRepoName()
   const r = useQuery(repoQuery(repo)).data!

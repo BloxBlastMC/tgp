@@ -5,17 +5,7 @@ import { Play } from 'lucide-react'
 import { Pager, RunRows } from '../../components/ci/common'
 import { EmptyState, Page } from '../../components/Page'
 import { ErrorState, FilterBar, SegmentedControl, SkeletonRows } from '../../components/ui'
-
-export type GlobalRunsSearch = { scope?: 'active'; mine?: true; page?: number }
-
-export function validateGlobalRuns(s: Record<string, unknown>): GlobalRunsSearch {
-  const out: GlobalRunsSearch = {}
-  if (s.scope === 'active') out.scope = 'active'
-  if (s.mine === true || s.mine === 'true' || s.mine === '1') out.mine = true
-  const p = Number(s.page)
-  if (Number.isInteger(p) && p > 1) out.page = p
-  return out
-}
+import type { GlobalRunsSearch } from './search'
 
 const PER_PAGE = 50
 

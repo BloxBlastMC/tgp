@@ -11,12 +11,7 @@ import { dueLabel } from '../../lib/format'
 import { milestoneProgress } from '../../lib/issues'
 import { canWrite as canWritePerm } from '../../lib/permissions'
 import { useRepoName } from '../repos/RepoLayout'
-
-export type MilestonesSearch = { state?: 'closed' }
-
-export function validateMilestones(s: Record<string, unknown>): MilestonesSearch {
-  return s.state === 'closed' ? { state: 'closed' } : {}
-}
+import type { MilestonesSearch } from './search'
 
 function useInvalidateMilestones(repo: string) {
   const qc = useQueryClient()
