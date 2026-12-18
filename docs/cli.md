@@ -124,6 +124,7 @@ written anywhere.
 | `tgp admin health [--refresh] [--repos n]` | Server health checks, disks, queues, storage per repository (admins). Exits 1 when a check fails |
 | `tgp admin user list\|view\|create\|edit\|reset-password\|reset-2fa\|access` | Users (admins) |
 | `tgp admin runner list\|view\|token\|edit\|delete` | CI runners (admins) |
+| `tgp admin runner edit ID [--name n] [--disable\|--enable] [--repos a,b\|--all-repos]` | Rename, disable or enable a runner, or restrict it to repositories' jobs. Restrict every host-job runner: a host job can read its token ([ci.md](ci.md#runners-for-host-jobs)) |
 | `tgp admin ci view\|set KEY=VALUE...` | CI limits and defaults (admins) |
 | `tgp admin audit [--actor u] [--action prefix] [-L n] [--before id]` | Audit log (admins) |
 | `tgp api [METHOD] PATH [-f k=v] [-F k=v] [--input file] [-H 'K: v'] [-i]` | Raw API request |

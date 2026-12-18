@@ -53,8 +53,10 @@ need `sh` and `tail` (every common base image has them).
 A runner reports its CPU and memory load every 10 seconds. One that stays
 silent past `runner_offline_after_seconds` (default 60) is offline, and its
 running jobs fail with "The runner stopped responding". Runners can be
-renamed, disabled (they finish their current jobs, then get no new ones) and
-removed under Admin → Runners.
+renamed, disabled (they finish their current jobs, then get no new ones),
+restricted to some repositories (they only get those repositories' jobs; see
+[Runners for host jobs](#runners-for-host-jobs)) and removed under
+Admin → Runners.
 
 Disabling is for draining a runner and doesn't revoke it: its token keeps
 working so running jobs can report back. If a runner host may be
@@ -79,6 +81,21 @@ Or at registration: `tgp-runner register … --allow-host-jobs trusted`.
 | `off` | nothing (the default) |
 | `trusted` | trusted runs only: pushes to the default branch, manual dispatches and releases |
 | `all` | every run, pull requests included. Use a throwaway machine (a VM recreated after each job): a host job can do anything the runner's user can, including through Docker. |
+
+> **Security: restrict every host runner to repositories.** A host job runs
+> as the runner's own user, so it can read `runner.toml` and take the
+> runner's token. With that token anyone can ask the server for jobs as
+> the runner and receive every job it is eligible for, including the
+> secrets and job tokens of **other repositories'** jobs. `trusted` doesn't
+> prevent this: any writer of any repository can push to its default
+> branch. So restrict each host runner to the repositories whose writers
+> may see each other's secrets, under **Admin → Runners → Repositories…**
+> or with `tgp admin runner edit ID --repos a,b` (`--all-repos` lifts the
+> restriction). The server enforces the restriction whatever the runner
+> reports: a restricted runner only gets jobs, container and host alike,
+> of its repositories, so a stolen token yields nothing beyond what those
+> repositories' writers could already run. A runner restricted to
+> repositories that are all deleted runs nothing until an admin changes it.
 
 How a host runner keeps jobs apart:
 
@@ -157,7 +174,8 @@ repository can't starve the others.
 **Why is my job waiting?** Queued jobs show the reason in the UI and in
 `tgp run view`. Examples: "no runner has labels gpu", "this repository is
 running 4 jobs (limit 4)", "Waiting for a free runner (2 matching, all busy
-or overloaded)". A job nobody picks up within 24 hours is cancelled.
+or overloaded)", "the matching runners (1) are restricted to other
+repositories". A job nobody picks up within 24 hours is cancelled.
 
 ## Workflow syntax
 
@@ -597,6 +615,7 @@ tgp workflow run deploy.yml -f env=staging --ref main
 tgp pr checks --watch                    # exit 0 passed, 1 failed, 8 pending
 tgp secret set DEPLOY_KEY < key.pem
 tgp admin runner list|view|token|edit|delete
+tgp admin runner edit 3 --repos game,engine   # only these repositories' jobs
 tgp admin ci view
 tgp admin ci set max_jobs_per_repo=2 max_concurrent_jobs=8
 tgp artifact list --run 34               # a run's artifacts

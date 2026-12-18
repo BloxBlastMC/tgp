@@ -227,6 +227,12 @@ tgp-runner`) and cgroup delegation, and with `XDG_RUNTIME_DIR` set. The
 runner logs at startup whether limits are enforced. See
 [ci.md](ci.md#runners-for-host-jobs).
 
+A host job runs as the runner's user and can read its token, which then
+receives every job that runner may run, other repositories' secrets
+included. So restrict each host runner to the repositories whose writers
+may see each other's secrets: **Admin → Runners → Repositories…** or
+`tgp admin runner edit ID --repos a,b`.
+
 ## Container registry
 
 The registry is part of tgp-server at `/v2/` and needs no setup beyond a
