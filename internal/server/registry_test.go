@@ -930,3 +930,168 @@ func TestRegistryLegacyBlobKey(t *testing.T) {
 		t.Fatalf("legacy blob not collected: %v", copies)
 	}
 }
+
+// regIndexJSON is an OCI index listing the images, and its digest.
+func regIndexJSON(t *testing.T, imgs ...v1.Image) ([]byte, string) {
+	t.Helper()
+	var ms []string
+	for _, img := range imgs {
+		raw, err := img.RawManifest()
+		if err != nil {
+			t.Fatal(err)
+		}
+		mt, _ := img.MediaType()
+		ms = append(ms, fmt.Sprintf(`{"mediaType":%q,"digest":%q,"size":%d,"platform":{"os":"linux","architecture":"amd64"}}`, mt, mustDigest(t, img), len(raw)))
+	}
+	b := []byte(`{"schemaVersion":2,"mediaType":"application/vnd.oci.image.index.v1+json","manifests":[` + strings.Join(ms, ",") + `]}`)
+	sum := sha256.Sum256(b)
+	return b, "sha256:" + hex.EncodeToString(sum[:])
+}
+
+// regPutIndex pushes an index and returns the response.
+func (e *regEnv) regPutIndex(image, ref, tok string, index []byte) (*http.Response, []byte) {
+	return e.raw("PUT", "/v2/"+image+"/manifests/"+ref, tok, index, map[string]string{"Content-Type": "application/vnd.oci.image.index.v1+json"})
+}
+
+// regPushUntagged pushes img to image and removes its tag.
+func (e *regEnv) regPushUntagged(t *testing.T, image, tok string, img v1.Image) {
+	t.Helper()
+	ref := e.ref(t, image+":tmp")
+	if err := remote.Write(ref, img, basic(tok)); err != nil {
+		t.Fatal(err)
+	}
+	if err := remote.Delete(ref, basic(tok)); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// An index push checks its child manifests exist. The garbage collector
+// collecting an old untagged child after that check must not leave the
+// index published without it: the check is in the push's transaction.
+func TestRegistryIndexChildCollectedDuringPush(t *testing.T) {
+	e := newRegEnv(t)
+	tok := e.miaToken
+	ctx := context.Background()
+	const image = "bloxblast/game/multi"
+	child, _ := random.Image(256, 1)
+	childDigest := mustDigest(t, child)
+	e.regPushUntagged(t, image, tok, child)
+	e.srv.ci.now = func() time.Time { return time.Now().Add(8 * 24 * time.Hour) }
+	index, indexDigest := regIndexJSON(t, child)
+	collected := false
+	e.srv.reg.testHook = func(event, d, key string) {
+		if event != "manifest-put" || d != indexDigest || collected {
+			return
+		}
+		collected = true
+		if err := e.srv.RunRegistryGC(ctx); err != nil {
+			t.Error(err)
+		}
+	}
+	res, body := e.regPutIndex(image, "v1", tok, index)
+	e.srv.reg.testHook = nil
+	if !collected {
+		t.Fatal("the push didn't reach the hook")
+	}
+	if res, _ := e.raw("HEAD", "/v2/"+image+"/manifests/"+childDigest, tok, nil, nil); res.StatusCode != 404 {
+		t.Fatalf("the collector didn't collect the untagged child: %d", res.StatusCode)
+	}
+	if res.StatusCode != 400 || !strings.Contains(string(body), "MANIFEST_BLOB_UNKNOWN") {
+		t.Fatalf("index pushed without its child: %d %s", res.StatusCode, body)
+	}
+	if res, _ := e.raw("HEAD", "/v2/"+image+"/manifests/v1", tok, nil, nil); res.StatusCode != 404 {
+		t.Fatalf("index tag published without its child: %d", res.StatusCode)
+	}
+	// With the child pushed again the index goes through.
+	e.regPushUntagged(t, image, tok, child)
+	if res, body := e.regPutIndex(image, "v1", tok, index); res.StatusCode != 201 {
+		t.Fatalf("index after re-pushing its child: %d %s", res.StatusCode, body)
+	}
+	if _, err := remote.Image(e.ref(t, image+"@"+childDigest), basic(tok)); err != nil {
+		t.Fatalf("pull child: %v", err)
+	}
+}
+
+// The garbage collector re-checks, in the deleting transaction, that no
+// index lists an untagged manifest it selected.
+func TestRegistryIndexPushedDuringGC(t *testing.T) {
+	e := newRegEnv(t)
+	tok := e.miaToken
+	ctx := context.Background()
+	const image = "bloxblast/game/multi"
+	child, _ := random.Image(256, 1)
+	childDigest := mustDigest(t, child)
+	e.regPushUntagged(t, image, tok, child)
+	e.srv.ci.now = func() time.Time { return time.Now().Add(8 * 24 * time.Hour) }
+	index, _ := regIndexJSON(t, child)
+	pushed := false
+	e.srv.reg.testHook = func(event, d, key string) {
+		if event != "gc-manifests-selected" || pushed {
+			return
+		}
+		pushed = true
+		if res, body := e.regPutIndex(image, "v1", tok, index); res.StatusCode != 201 {
+			t.Errorf("index push during collection: %d %s", res.StatusCode, body)
+		}
+	}
+	if err := e.srv.RunRegistryGC(ctx); err != nil {
+		t.Fatal(err)
+	}
+	e.srv.reg.testHook = nil
+	if !pushed {
+		t.Fatal("the collector selected no manifests")
+	}
+	if _, err := remote.Image(e.ref(t, image+"@"+childDigest), basic(tok)); err != nil {
+		t.Fatalf("child listed by an index collected: %v", err)
+	}
+}
+
+// A manifest an index lists can't be deleted, nor collected, until the
+// index is gone.
+func TestRegistryIndexChildDelete(t *testing.T) {
+	e := newRegEnv(t)
+	tok := e.miaToken
+	ctx := context.Background()
+	const image = "bloxblast/game/multi"
+	idx, _ := random.Index(256, 1, 2)
+	if err := remote.WriteIndex(e.ref(t, image+":v1"), idx, basic(tok)); err != nil {
+		t.Fatal(err)
+	}
+	im, _ := idx.IndexManifest()
+	child := im.Manifests[0].Digest.String()
+	res, body := e.raw("DELETE", "/v2/"+image+"/manifests/"+child, tok, nil, nil)
+	if res.StatusCode != 409 || !strings.Contains(string(body), "DENIED") {
+		t.Fatalf("delete a listed child: %d %s", res.StatusCode, body)
+	}
+	e.mia.mustDo("DELETE", "/repos/game/packages/versions?name=multi&digest="+child, nil, 409)
+	e.srv.ci.now = func() time.Time { return time.Now().Add(30 * 24 * time.Hour) }
+	if err := e.srv.RunRegistryGC(ctx); err != nil {
+		t.Fatal(err)
+	}
+	for _, m := range im.Manifests {
+		if res, _ := e.raw("HEAD", "/v2/"+image+"/manifests/"+m.Digest.String(), tok, nil, nil); res.StatusCode != 200 {
+			t.Fatalf("child %s of a tagged index: %d", m.Digest, res.StatusCode)
+		}
+	}
+	e.srv.ci.now = nil
+	if res, body := e.raw("DELETE", "/v2/"+image+"/manifests/"+mustDigest(t, idx), tok, nil, nil); res.StatusCode != 202 {
+		t.Fatalf("delete index: %d %s", res.StatusCode, body)
+	}
+	if res, body := e.raw("DELETE", "/v2/"+image+"/manifests/"+child, tok, nil, nil); res.StatusCode != 202 {
+		t.Fatalf("delete child after its index: %d %s", res.StatusCode, body)
+	}
+}
+
+func TestRegistryManifestLockQueries(t *testing.T) {
+	pg := bun.NewDB(&sql.DB{}, pgdialect.New())
+	if q := regLockManifestsQuery(pg, []int64{3, 1}).String(); !strings.HasSuffix(q, `ORDER BY "rm"."id" FOR UPDATE`) {
+		t.Fatalf("manifest lock query: %s", q)
+	}
+	var dest []model.RegistryManifest
+	if q := regChildManifestsQuery(pg, true, &dest, 1, []string{"sha256:a"}).String(); !strings.HasSuffix(q, `ORDER BY "rm"."id" FOR SHARE`) {
+		t.Fatalf("child lock query: %s", q)
+	}
+	if q := regChildManifestsQuery(pg, false, &dest, 1, []string{"sha256:a"}).String(); strings.Contains(q, " FOR ") {
+		t.Fatalf("child query without locks: %s", q)
+	}
+}

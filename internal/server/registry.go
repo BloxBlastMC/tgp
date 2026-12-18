@@ -1123,16 +1123,9 @@ func (s *Server) regPutManifest(w http.ResponseWriter, r *http.Request, p *Princ
 	var imageSize int64
 	platforms := []string{}
 	if registry.IsIndex(mediaType) {
+		// The child manifests are checked in the transaction below.
 		for _, d := range man.Manifests {
-			child, err := s.regFindManifest(ctx, img, d.Digest)
-			if err != nil {
-				return regInternal(s, "load manifest", err)
-			}
-			if child == nil {
-				return regErrorf(http.StatusBadRequest, registry.CodeManifestBlobUnknown, "the index lists manifest %s, which isn't in %s; push it first", d.Digest, t.name)
-			}
 			refs[d.Digest] = "manifest"
-			imageSize += child.ImageSize
 			if ps := d.Platform.String(); ps != "" {
 				platforms = append(platforms, ps)
 			}
@@ -1155,7 +1148,40 @@ func (s *Server) regPutManifest(w http.ResponseWriter, r *http.Request, p *Princ
 	var m *model.RegistryManifest
 	var missing *regErr
 	errMissing := errors.New("missing blob")
+	s.regHook("manifest-put", digest, "")
 	err = s.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+		// An index's child manifests must be in the image. Checked here,
+		// in the transaction that adds the index's references, so that a
+		// manifest delete or the garbage collector can't remove a child
+		// between the check and the commit: they lock the manifests they
+		// delete and re-check that no index lists them (see
+		// regLockManifestsQuery). On PostgreSQL the children are locked
+		// FOR SHARE until commit; SQLite runs one transaction at a time.
+		if registry.IsIndex(mediaType) {
+			var children []model.RegistryManifest
+			digests := make([]string, 0, len(man.Manifests))
+			for _, d := range man.Manifests {
+				digests = append(digests, d.Digest)
+			}
+			if len(digests) > 0 {
+				if err := regChildManifestsQuery(tx, s.db.IsPostgres(), &children, img.ID, sortedUnique(digests)).Scan(ctx); err != nil {
+					return err
+				}
+			}
+			sizes := make(map[string]int64, len(children))
+			for _, c := range children {
+				sizes[c.Digest] = c.ImageSize
+			}
+			imageSize = 0
+			for _, d := range man.Manifests {
+				size, ok := sizes[d.Digest]
+				if !ok {
+					missing = regErrorf(http.StatusBadRequest, registry.CodeManifestBlobUnknown, "the index lists manifest %s, which isn't in %s; push it first", d.Digest, t.name)
+					return errMissing
+				}
+				imageSize += size
+			}
+		}
 		// Every blob must be linked to the image and stored. Touching the
 		// link restarts its garbage-collection grace period, and inside
 		// the transaction that adds the references it can't be collected
@@ -1267,7 +1293,9 @@ func (s *Server) regDeleteManifest(w http.ResponseWriter, r *http.Request, p *Pr
 		if m == nil {
 			return errRegManifestUnknown(ref)
 		}
-		if err := s.deleteManifest(ctx, t, m); err != nil {
+		if err := s.deleteManifest(ctx, t, m); errors.Is(err, errManifestListed) {
+			return regErrorf(http.StatusConflict, registry.CodeDenied, "manifest %s is listed by an index in %s; delete the index first", ref, t.name)
+		} else if err != nil {
 			return regInternal(s, "delete manifest", err)
 		}
 		_ = s.record(ctx, s.db, audit.PackageDelete, "package", t.name+"@"+ref, map[string]any{"repo": t.repo.Name, "image": t.image, "digest": ref})
@@ -1289,14 +1317,33 @@ func (s *Server) regDeleteManifest(w http.ResponseWriter, r *http.Request, p *Pr
 	return nil
 }
 
-// deleteManifest removes a manifest and its tags. Blobs stay until the
-// garbage collector finds them unused.
+// errManifestListed: the manifest can't be deleted while an index in its
+// image lists it.
+var errManifestListed = errors.New("registry: the manifest is listed by an index")
+
+// deleteManifest removes a manifest and its tags, or fails with
+// errManifestListed if an index in the image lists it. Blobs stay until
+// the garbage collector finds them unused.
 func (s *Server) deleteManifest(ctx context.Context, t *regTarget, m *model.RegistryManifest) error {
+	pg := s.db.IsPostgres()
 	err := s.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
-		if err := regTouchLinks(ctx, tx, s.db.IsPostgres(), s.now(), []int64{m.ID}); err != nil {
+		if err := regTouchLinks(ctx, tx, pg, s.now(), []int64{m.ID}); err != nil {
 			return err
 		}
-		_, err := tx.NewDelete().Model((*model.RegistryManifest)(nil)).Where("id = ?", m.ID).Exec(ctx)
+		if pg {
+			var ids []int64
+			if err := regLockManifestsQuery(tx, []int64{m.ID}).Scan(ctx, &ids); err != nil {
+				return err
+			}
+		}
+		listed, err := tx.NewSelect().Model((*model.RegistryManifest)(nil)).Where("rm.id = ?", m.ID).Where(regListedByIndex).Exists(ctx)
+		if err != nil {
+			return err
+		}
+		if listed {
+			return errManifestListed
+		}
+		_, err = tx.NewDelete().Model((*model.RegistryManifest)(nil)).Where("rm.id = ?", m.ID).Exec(ctx)
 		return err
 	})
 	if err != nil {
@@ -1337,6 +1384,41 @@ const regLinksUsedBy = `EXISTS (SELECT 1 FROM registry_manifest_refs r JOIN regi
 func regLockLinksQuery(tx bun.IDB, manifestIDs []int64) *bun.SelectQuery {
 	return tx.NewSelect().Model((*model.RegistryImageBlob)(nil)).ColumnExpr("rib.image_id").
 		Where(regLinksUsedBy, bun.List(manifestIDs)).Order("rib.image_id", "rib.digest").For("UPDATE OF rib")
+}
+
+// regListedByIndex matches the manifests (rm) an index in their image
+// lists. The registry_manifest_refs rows of an index name its children by
+// digest, without a foreign key, so whatever deletes a manifest checks
+// this in the deleting transaction, after regLockManifestsQuery.
+const regListedByIndex = `EXISTS (SELECT 1 FROM registry_manifest_refs r JOIN registry_manifests p ON p.id = r.manifest_id
+	WHERE p.image_id = rm.image_id AND r.digest = rm.digest AND r.kind = 'manifest')`
+
+// regLockManifestsQuery locks (PostgreSQL) manifests about to be deleted,
+// in id order. An index push holds its children FOR SHARE until it
+// commits (see regChildManifestsQuery), so this waits for it, and under
+// READ COMMITTED the statements after it see the index's references: the
+// regListedByIndex check must be a later statement than the lock, since a
+// single DELETE checks its subqueries against the snapshot it started
+// with. Conversely an index push that starts after the lock waits for the
+// delete to commit and then no longer finds the child.
+//
+// Call it after regTouchLinks: blob links are locked before manifests,
+// the order a manifest push takes them in.
+func regLockManifestsQuery(tx bun.IDB, ids []int64) *bun.SelectQuery {
+	return tx.NewSelect().Model((*model.RegistryManifest)(nil)).Column("rm.id").
+		Where("rm.id IN (?)", bun.List(ids)).Order("rm.id").For("UPDATE")
+}
+
+// regChildManifestsQuery loads the image's manifests with the given
+// digests (an index's children) into dest, locked FOR SHARE in id order on
+// PostgreSQL, the order regLockManifestsQuery locks them in.
+func regChildManifestsQuery(tx bun.IDB, pg bool, dest *[]model.RegistryManifest, imageID int64, digests []string) *bun.SelectQuery {
+	q := tx.NewSelect().Model(dest).Column("rm.id", "rm.digest", "rm.image_size").
+		Where("rm.image_id = ? AND rm.digest IN (?)", imageID, bun.List(digests)).Order("rm.id")
+	if pg {
+		q = q.For("SHARE")
+	}
+	return q
 }
 
 // sortedUnique returns the distinct strings of ss, sorted.

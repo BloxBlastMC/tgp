@@ -67,7 +67,10 @@ type regState struct {
 	// testHook, if set (tests only, before serving), is called at points
 	// where races are tested: "blob-stored" after an upload stored a blob
 	// copy (key) and before recording it, "gc-blob-unrecorded" after the
-	// garbage collector deleted a blob's row and before deleting its key.
+	// garbage collector deleted a blob's row and before deleting its key,
+	// "manifest-put" before a manifest push (digest) opens its transaction,
+	// "gc-manifests-selected" after the garbage collector selected untagged
+	// manifests and before opening the transaction that deletes them.
 	testHook func(event, digest, key string)
 	// heartbeat overrides uploadHeartbeat (tests).
 	heartbeat time.Duration
@@ -195,10 +198,13 @@ func (s *Server) registryGC(ctx context.Context) error {
 	// 3. Untagged manifests past retention that no index in their image
 	// lists. Deleting an index can orphan its children, hence the loop.
 	// Their blob links get a fresh grace period (see regTouchLinks).
+	// The candidates are re-checked in the deleting transaction, after
+	// locking them, so a tag or an index pushed meanwhile keeps them (see
+	// regLockManifestsQuery).
 	cutoff := now.Add(-time.Duration(rs.UntaggedRetentionDays) * 24 * time.Hour)
 	const untagged = `rm.created_at < ? AND NOT EXISTS (SELECT 1 FROM registry_tags t WHERE t.manifest_id = rm.id)
-		AND NOT EXISTS (SELECT 1 FROM registry_manifest_refs r JOIN registry_manifests p ON p.id = r.manifest_id
-			WHERE p.image_id = rm.image_id AND r.digest = rm.digest AND r.kind = 'manifest')`
+		AND NOT ` + regListedByIndex
+	pg := s.db.IsPostgres()
 	for i := 0; i < 5; i++ {
 		var ids []int64
 		if err := s.db.NewSelect().Model((*model.RegistryManifest)(nil)).Column("rm.id").Where(untagged, cutoff).
@@ -208,9 +214,16 @@ func (s *Server) registryGC(ctx context.Context) error {
 		if len(ids) == 0 {
 			break
 		}
+		s.regHook("gc-manifests-selected", "", "")
 		err := s.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
-			if err := regTouchLinks(ctx, tx, s.db.IsPostgres(), now, ids); err != nil {
+			if err := regTouchLinks(ctx, tx, pg, now, ids); err != nil {
 				return err
+			}
+			if pg {
+				var locked []int64
+				if err := regLockManifestsQuery(tx, ids).Scan(ctx, &locked); err != nil {
+					return err
+				}
 			}
 			_, err := tx.NewDelete().Model((*model.RegistryManifest)(nil)).Where("rm.id IN (?)", bun.List(ids)).
 				Where(untagged, cutoff).Exec(ctx)
