@@ -846,7 +846,7 @@ func TestRegistryIdleUploads(t *testing.T) {
 	if err := e.srv.saveRegistrySettings(ctx, rs); err != nil {
 		t.Fatal(err)
 	}
-	t0 := time.Now()
+	t0 := time.Now().Truncate(time.Microsecond) // what the database keeps
 	at := func(d time.Duration) { e.srv.ci.now = func() time.Time { return t0.Add(d) } }
 	start := func() (string, string) {
 		t.Helper()

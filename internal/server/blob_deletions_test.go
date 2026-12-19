@@ -66,7 +66,7 @@ func pendingDeletions(t *testing.T, s *Server) []model.BlobDeletion {
 func TestReleaseAssetBlobsDeletedAfterGrace(t *testing.T) {
 	p := newPREnv(t)
 	ctx := context.Background()
-	t0 := time.Now().UTC()
+	t0 := time.Now().UTC().Truncate(time.Microsecond) // what the database keeps
 	p.srv.ci.now = func() time.Time { return t0 }
 
 	var rel apigen.Release
@@ -145,7 +145,7 @@ func TestPurgeBlobs(t *testing.T) {
 	e := newEnv(t)
 	s := e.srv
 	ctx := context.Background()
-	t0 := time.Now().UTC()
+	t0 := time.Now().UTC().Truncate(time.Microsecond) // what the database keeps
 	s.ci.now = func() time.Time { return t0 }
 
 	putBlobT(t, s, "artifacts/1/a.zip", "a")
