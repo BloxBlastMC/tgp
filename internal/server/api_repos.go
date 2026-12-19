@@ -8,7 +8,6 @@ import (
 	"net/http"
 	"path"
 	"sort"
-	"strconv"
 	"strings"
 	"time"
 
@@ -217,23 +216,10 @@ func (a *api) DeleteRepo(ctx context.Context, req apigen.DeleteRepoRequestObject
 	if err != nil {
 		return nil, err
 	}
-	var jobIDs []int64
-	if err := s.db.NewSelect().Model((*model.Job)(nil)).Column("id").Where("repo_id = ?", repo.ID).Scan(ctx, &jobIDs); err != nil {
-		return nil, err
-	}
+	// The repository's stored blobs are queued for deletion in the
+	// transaction deleting it (see deleteRepoBlobsLater).
 	if err := s.repos.Delete(ctx, repo); err != nil {
 		return nil, err
-	}
-	for _, id := range jobIDs { // CI logs live outside the database
-		if err := s.store.DeletePrefix(ctx, logPrefix(id)); err != nil {
-			s.log.Warn("delete CI logs", "job", id, "err", err)
-		}
-	}
-	// Artifacts, caches and release assets are stored under the repo's ID.
-	for _, prefix := range []string{"artifacts", "caches", "releases"} {
-		if err := s.store.DeletePrefix(ctx, prefix+"/"+strconv.FormatInt(repo.ID, 10)); err != nil {
-			s.log.Warn("delete repository blobs", "prefix", prefix, "repo", repo.ID, "err", err)
-		}
 	}
 	_ = audit.Record(ctx, s.db, audit.Entry{Actor: mustPrincipal(ctx).User, Action: audit.RepoDelete, TargetType: "repo", Target: repo.Name, IP: clientIP(r)})
 	return apigen.DeleteRepo204Response{}, nil
@@ -308,6 +294,8 @@ func gitErr(err error, what, p string) error {
 		return apierr.Validation("%q is a file, not a directory", p)
 	case errors.Is(err, git.ErrNotFile):
 		return apierr.Validation("%q is not a file", p)
+	case errors.Is(err, git.ErrTooLarge):
+		return apierr.Validation("%q is too large for this view (over %d KiB)", p, maxBlobBytes>>10)
 	}
 	return err
 }
@@ -626,7 +614,12 @@ func (a *api) GetBlame(ctx context.Context, req apigen.GetBlameRequestObject) (a
 	if err != nil {
 		return nil, err
 	}
-	ranges, err := g.Blame(ctx, commit, p)
+	release, err := a.s.acquireGit(ctx)
+	if err != nil {
+		return nil, apierr.New(http.StatusServiceUnavailable, apierr.CodeUnavailable, "the server is busy; try again shortly")
+	}
+	defer release()
+	ranges, err := g.Blame(ctx, commit, p, maxBlobBytes)
 	if err != nil {
 		return nil, gitErr(err, "file", p)
 	}

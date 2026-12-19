@@ -35,6 +35,13 @@ type ciState struct {
 	now func() time.Time
 	// lastRetention is when storage retention last ran (UnixNano).
 	lastRetention atomic.Int64
+
+	// Test hooks; nil in production.
+	// lockHook sees every repository CI lock taken (lockCIRepo).
+	lockHook func(repoID int64)
+	// artifactStaged runs between storing an uploaded artifact's blob and
+	// recording it.
+	artifactStaged func()
 }
 
 func (s *Server) now() time.Time {

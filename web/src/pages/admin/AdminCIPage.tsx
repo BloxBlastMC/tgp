@@ -119,6 +119,7 @@ export function AdminCIPage() {
           <div className="grid grid-cols-2 gap-4 sm:grid-cols-3">
             <NumField f={f} set={set} k="artifact_max_mb" label="Max artifact size (MB)" hint="Zipped size of one upload" />
             <NumField f={f} set={set} k="artifact_retention_days" label="Keep artifacts (days)" hint="Workflows may ask for less with retention-days." />
+            <NumField f={f} set={set} k="artifact_quota_mb" label="Artifact quota per repository (MB)" hint="Uploads that would exceed it fail. 0 = no limit" />
             <NumField f={f} set={set} k="release_asset_max_mb" label="Max release file size (MB)" />
             <NumField f={f} set={set} k="cache_quota_mb" label="Cache quota per repository (MB)" hint="Least recently used caches are evicted above it. 0 = no limit" />
             <NumField f={f} set={set} k="cache_retention_days" label="Delete unused caches after (days)" />

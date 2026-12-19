@@ -38,13 +38,7 @@ import { EventLine } from '../../components/issues/EventLine'
 import { MetaSections, type MetaPatch } from '../../components/issues/meta'
 import { useRepoName } from '../repos/RepoLayout'
 import { MergeBox } from './MergeBox'
-
-type Tab = 'conversation' | 'commits' | 'files'
-export type PullSearch = { tab?: Tab }
-
-export function validatePull(s: Record<string, unknown>): PullSearch {
-  return s.tab === 'commits' || s.tab === 'files' ? { tab: s.tab } : {}
-}
+import type { PullSearch, PullTab as Tab } from './search'
 
 /** An inline comment waiting to be submitted with a review. */
 type Pending = { key: string; path: string; side: 'old' | 'new'; line: number; body: string }

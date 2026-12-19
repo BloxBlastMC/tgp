@@ -187,3 +187,49 @@ func TestHostJobs(t *testing.T) {
 		t.Fatalf("busy wait reason: %s", w)
 	}
 }
+
+func TestRepoRestriction(t *testing.T) {
+	l := Limits{}
+	jobA := Job{ID: 1, RepoID: 1, QueuedAt: t0}
+	jobB := Job{ID: 2, RepoID: 2, QueuedAt: t0.Add(-time.Hour)} // older, would win otherwise
+	hostB := Job{ID: 3, RepoID: 2, Labels: []string{"host"}, Host: true, Trusted: true, QueuedAt: t0.Add(-2 * time.Hour)}
+
+	onlyA := Runner{ID: 1, Labels: []string{"host"}, Capacity: 2, Online: true, HostMode: "trusted", Restricted: true, Repos: map[int64]bool{1: true}}
+	if j, ok := Pick(l, onlyA, State{}, []Job{hostB, jobB, jobA}); !ok || j.ID != 1 {
+		t.Fatalf("restricted runner: got %v %v, want job 1", j, ok)
+	}
+	if j, ok := Pick(l, onlyA, State{}, []Job{hostB, jobB}); ok {
+		t.Fatalf("runner restricted to repo 1 got repo %d's job %d", j.RepoID, j.ID)
+	}
+	// A restriction whose repositories are all gone allows nothing.
+	none := Runner{ID: 2, Capacity: 2, Online: true, Restricted: true}
+	if j, ok := Pick(l, none, State{}, []Job{jobA, jobB}); ok {
+		t.Fatalf("runner restricted to no repositories got job %d", j.ID)
+	}
+	// Unrestricted runners (Repos ignored) behave as before.
+	open := Runner{ID: 3, Capacity: 2, Online: true, Repos: map[int64]bool{1: true}}
+	if j, ok := Pick(l, open, State{}, []Job{jobA, jobB}); !ok || j.ID != 2 {
+		t.Fatalf("unrestricted runner: got %v %v, want job 2", j, ok)
+	}
+	// Simulated over a queue, the restricted runner only ever starts repo 1.
+	order, _ := simulate(l, []Runner{{ID: 4, Capacity: 10, Restricted: true, Repos: map[int64]bool{1: true}}},
+		append(queue(1, 3, time.Minute), queue(2, 3, 0)...))
+	if fmt.Sprint(order) != "[1 1 1]" {
+		t.Fatalf("order %v", order)
+	}
+
+	if w := WaitReason(l, []Runner{onlyA}, State{}, jobB); !strings.Contains(w, "restricted to other repositories") {
+		t.Fatalf("wait reason: %s", w)
+	}
+	// An allowed runner that's offline: the restricted one isn't the reason.
+	offB := Runner{ID: 5, Restricted: true, Repos: map[int64]bool{2: true}}
+	if w := WaitReason(l, []Runner{onlyA, offB}, State{}, jobB); !strings.Contains(w, "is online") {
+		t.Fatalf("wait reason with an allowed offline runner: %s", w)
+	}
+	// A restricted runner that wouldn't take the host job anyway: the host
+	// mode is the reason, not the restriction.
+	offHost := Runner{ID: 6, Labels: []string{"host"}, Online: true, HostMode: "off", Restricted: true}
+	if w := WaitReason(l, []Runner{offHost}, State{}, hostB); !strings.Contains(w, `allow_host_jobs = "trusted"`) {
+		t.Fatalf("host wait reason: %s", w)
+	}
+}

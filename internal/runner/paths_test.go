@@ -101,7 +101,89 @@ func TestUntarRejectsEscapes(t *testing.T) {
 }
 
 func TestCacheVersion(t *testing.T) {
-	if cacheVersion("a\nb\n") != cacheVersion("  a\n\nb") || cacheVersion("a") == cacheVersion("b") {
+	if cacheVersion("a\nb\n", "host") != cacheVersion("  a\n\nb", "host") || cacheVersion("a", "host") == cacheVersion("b", "host") || cacheVersion("a", "host") == cacheVersion("a", "container") {
 		t.Fatal("cache versions")
+	}
+}
+
+func TestCacheRootsAndConfinement(t *testing.T) {
+	roots := cacheRoots{ws: "/jobs/1/workspace", home: "/jobs/1/home"}
+	for full, want := range map[string]string{
+		"/jobs/1/workspace":         "workspace",
+		"/jobs/1/workspace/node/x":  "workspace/node/x",
+		"/jobs/1/home/.npm":         "home/.npm",
+		"/opt/deps":                 "root/opt/deps",
+		"/jobs/1/workspace-other/x": "root/jobs/1/workspace-other/x",
+	} {
+		if got := roots.name(full); got != want {
+			t.Errorf("name(%s) = %s, want %s", full, got, want)
+		}
+	}
+	// Restored by a later job with other directories.
+	later := cacheRoots{ws: "/jobs/2/workspace", home: "/jobs/2/home"}
+	if p, ok := later.path("workspace/node/x"); !ok || p != "/jobs/2/workspace/node/x" {
+		t.Errorf("path: %s %v", p, ok)
+	}
+	if _, ok := later.path("etc/passwd"); ok {
+		t.Error("an unknown prefix resolved")
+	}
+
+	ps, err := parsePaths("node\n~/.npm", later.ws, later.home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var in bytes.Buffer
+	tw := tar.NewWriter(&in)
+	add := func(name string, typ byte, link string) {
+		h := &tar.Header{Name: name, Typeflag: typ, Linkname: link, Mode: 0o644}
+		body := ""
+		if typ == tar.TypeReg {
+			body = "x"
+			h.Size = 1
+		}
+		if err := tw.WriteHeader(h); err != nil {
+			t.Fatal(err)
+		}
+		tw.Write([]byte(body))
+	}
+	add("workspace/node/", tar.TypeDir, "")
+	add("workspace/node/a.js", tar.TypeReg, "")
+	add("home/.npm/c", tar.TypeReg, "")
+	add("workspace/node/../../../../etc/cron", tar.TypeReg, "") // cleans to /etc/cron: no known prefix
+	add("home/.bashrc", tar.TypeReg, "")                        // home, but not a cached path
+	add("root/etc/passwd", tar.TypeReg, "")
+	add("workspace/node/esc", tar.TypeSymlink, "/etc")
+	add("workspace/node/esc/shadow", tar.TypeReg, "") // through the symlink above
+	add("workspace/node/hl", tar.TypeLink, "root/etc/passwd")
+	add("workspace/node/b.js", tar.TypeLink, "workspace/node/a.js")
+	add("weird", tar.TypeReg, "")
+	tw.Close()
+
+	var out bytes.Buffer
+	dropped, err := confineCacheTar(&in, &out, later, ps)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	tr := tar.NewReader(&out)
+	for {
+		h, err := tr.Next()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		got = append(got, h.Name+"|"+h.Linkname)
+	}
+	want := []string{
+		"jobs/2/workspace/node/|",
+		"jobs/2/workspace/node/a.js|",
+		"jobs/2/home/.npm/c|",
+		"jobs/2/workspace/node/esc|/etc",
+		"jobs/2/workspace/node/b.js|jobs/2/workspace/node/a.js",
+	}
+	if strings.Join(got, "\n") != strings.Join(want, "\n") || dropped != 6 {
+		t.Fatalf("kept (dropped %d):\n%s", dropped, strings.Join(got, "\n"))
 	}
 }

@@ -87,6 +87,34 @@ func TestTOTPReplayProtection(t *testing.T) {
 	}
 }
 
+func TestFailureLimiterAttempt(t *testing.T) {
+	l := NewFailureLimiter(3, time.Minute)
+	now := time.Unix(0, 0)
+	l.now = func() time.Time { return now }
+	// Three attempts in flight at once use up the budget: a fourth
+	// concurrent attempt is refused before any of them has failed.
+	for i := 0; i < 3; i++ {
+		if ok, _ := l.Attempt("k"); !ok {
+			t.Fatalf("attempt %d refused", i)
+		}
+	}
+	if ok, until := l.Attempt("k"); ok || until.IsZero() {
+		t.Fatalf("fourth attempt allowed (until %v)", until)
+	}
+	// An attempt that didn't fail is given back.
+	l.Release("k")
+	if ok, _ := l.Attempt("k"); !ok {
+		t.Fatal("released attempt not available again")
+	}
+	if b, _ := l.Blocked("k"); !b {
+		t.Fatal("should be blocked at the limit")
+	}
+	now = now.Add(2 * time.Minute)
+	if ok, _ := l.Attempt("k"); !ok {
+		t.Fatal("should unblock after the window")
+	}
+}
+
 func TestFailureLimiter(t *testing.T) {
 	l := NewFailureLimiter(3, time.Minute)
 	now := time.Unix(0, 0)

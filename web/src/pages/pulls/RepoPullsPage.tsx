@@ -6,7 +6,8 @@ import { EmptyState } from '../../components/Page'
 import { ButtonLink, ErrorState, FilterBar, Pagination, SearchInput, SegmentedControl, SkeletonRows } from '../../components/ui'
 import { canWrite as canWritePerm } from '../../lib/permissions'
 import { useRepoName } from '../repos/RepoLayout'
-import { PullRows, pullStates, type PullListSearch } from './PullList'
+import { PullRows, pullStates } from './PullList'
+import type { PullListSearch } from './search'
 
 export function RepoPullsPage() {
   const name = useRepoName()

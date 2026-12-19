@@ -58,6 +58,12 @@ type Manifest struct {
 	Storage bool `json:"storage"`
 	// Caches is false when CI caches were left out (--no-caches).
 	Caches bool `json:"caches"`
+	// Sequences is the largest id each table has handed out, which may be
+	// above the largest id left in it. A restore continues numbering from
+	// there, so the ids of deleted rows are never handed out again:
+	// storage keys and prefixes queued for deletion (blob_deletions) are
+	// named after such ids.
+	Sequences map[string]int64 `json:"sequences,omitempty"`
 }
 
 // Stats summarises what a backup or restore handled.
@@ -92,9 +98,19 @@ var skipTables = map[string]bool{"bun_migrations": true, "bun_migration_locks": 
 
 // Create writes a backup to w.
 func Create(ctx context.Context, w io.Writer, o Options) (*Manifest, *Stats, error) {
-	src, cleanup, err := snapshot(ctx, o)
+	src, release, err := snapshot(ctx, o)
 	if err != nil {
 		return nil, nil, err
+	}
+	// The snapshot is released as soon as the database is dumped: a
+	// PostgreSQL transaction held open through the repository and blob
+	// copies (hours, for big installations) would hold back vacuum.
+	released := false
+	cleanup := func() {
+		if !released {
+			released = true
+			release()
+		}
 	}
 	defer cleanup()
 
@@ -117,6 +133,9 @@ func Create(ctx context.Context, w io.Writer, o Options) (*Manifest, *Stats, err
 	if m.Tables, err = loadOrder(ctx, src.q, src.driver, tables); err != nil {
 		return nil, nil, err
 	}
+	if m.Sequences, err = idHighWater(ctx, src.q, src.driver, tables); err != nil {
+		return nil, nil, err
+	}
 
 	gz := gzip.NewWriter(w)
 	tw := tar.NewWriter(gz)
@@ -134,6 +153,11 @@ func Create(ctx context.Context, w io.Writer, o Options) (*Manifest, *Stats, err
 		stats.Tables++
 		stats.Rows += n
 	}
+	var repoNames []string
+	if err := src.q.NewRaw(`SELECT lower_name FROM repos ORDER BY lower_name`).Scan(ctx, &repoNames); err != nil {
+		return nil, nil, fmt.Errorf("list repositories: %w", err)
+	}
+	cleanup()
 	o.Log.Info("database dumped", "tables", stats.Tables, "rows", stats.Rows)
 
 	if m.MasterKey {
@@ -147,10 +171,6 @@ func Create(ctx context.Context, w io.Writer, o Options) (*Manifest, *Stats, err
 		stats.MasterKey = true
 	}
 
-	var repoNames []string
-	if err := src.q.NewRaw(`SELECT lower_name FROM repos ORDER BY lower_name`).Scan(ctx, &repoNames); err != nil {
-		return nil, nil, fmt.Errorf("list repositories: %w", err)
-	}
 	for _, name := range repoNames {
 		n, err := addRepo(tw, filepath.Join(o.Config.Repos.Root, name+".git"), "repos/"+name+".git")
 		if errors.Is(err, fs.ErrNotExist) {
@@ -165,6 +185,12 @@ func Create(ctx context.Context, w io.Writer, o Options) (*Manifest, *Stats, err
 	}
 	o.Log.Info("repositories archived", "repos", stats.Repos, "bytes", stats.RepoBytes)
 
+	// Blobs are copied after the database dump, from the live storage.
+	// Blobs created meanwhile are extra (unreferenced). The server deletes
+	// a stored blob only a grace period (a day) after the rows referencing
+	// it, queuing it in blob_deletions, so every blob the dump refers to is
+	// still in storage now, unless the backup took longer than that. The
+	// restored server processes the restored queue. See docs/backup.md.
 	if m.Storage {
 		if err := addStorage(tw, localStoragePath(o.Config), o.NoCaches, stats); err != nil {
 			return nil, nil, fmt.Errorf("storage: %w", err)

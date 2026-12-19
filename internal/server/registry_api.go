@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"errors"
 	"sort"
 
 	"git.taile67276.ts.net/BloxBlast/tgp/internal/api/apigen"
@@ -181,7 +182,9 @@ func (a *api) DeletePackageVersion(ctx context.Context, req apigen.DeletePackage
 	if m == nil || !registry.ValidDigest(req.Params.Digest) {
 		return nil, apierr.NotFound("no version %s in %s", req.Params.Digest, t.name)
 	}
-	if err := s.deleteManifest(ctx, t, m); err != nil {
+	if err := s.deleteManifest(ctx, t, m); errors.Is(err, errManifestListed) {
+		return nil, apierr.Conflict("version %s is listed by an index in %s; delete the index first", m.Digest, t.name)
+	} else if err != nil {
 		return nil, err
 	}
 	if err := s.record(ctx, s.db, audit.PackageDelete, "package", t.name+"@"+m.Digest, map[string]any{"repo": t.repo.Name, "image": t.image, "digest": m.Digest}); err != nil {

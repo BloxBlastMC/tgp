@@ -6,6 +6,7 @@ import type { Session } from '../api/client'
 import { reposQuery } from '../api/queries'
 import { canTriage, canWrite } from './permissions'
 import { loadVisits, pickRecent } from './recent'
+import { clearAccountData } from './session'
 import { setThemePref } from './theme'
 
 /** True on macOS/iOS, where the command key replaces Ctrl. */
@@ -55,7 +56,7 @@ export function useLogout() {
   return async () => {
     await api.POST('/auth/logout')
     qc.setQueryData(['session'], null)
-    qc.removeQueries({ predicate: (q) => q.queryKey[0] !== 'meta' && q.queryKey[0] !== 'session' })
+    clearAccountData(qc)
     void navigate({ to: '/login' })
   }
 }

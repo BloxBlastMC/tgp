@@ -2,6 +2,8 @@ package server
 
 import (
 	"context"
+	"database/sql"
+	"errors"
 	"fmt"
 	"net/url"
 	"strconv"
@@ -22,13 +24,36 @@ func runnerOnline(r *model.Runner, now time.Time, cs ciSettings) bool {
 	return r.LastSeenAt != nil && now.Sub(*r.LastSeenAt) < cs.offlineAfter()
 }
 
-func toSchedRunner(r *model.Runner, busy int, now time.Time, cs ciSettings) scheduler.Runner {
+// toSchedRunner converts a runner; repos is its repository set (see
+// runnerRepoSets), used when the runner is restricted.
+func toSchedRunner(r *model.Runner, busy int, repos map[int64]bool, now time.Time, cs ciSettings) scheduler.Runner {
 	sr := scheduler.Runner{ID: r.ID, Labels: jsonStrings(r.Labels), Capacity: r.Capacity, Busy: busy, Disabled: r.Disabled,
-		Online: runnerOnline(r, now, cs), HostMode: r.HostMode}
+		Online: runnerOnline(r, now, cs), HostMode: r.HostMode, Restricted: r.RestrictRepos, Repos: repos}
 	if r.CPUPercent != nil {
 		sr.CPUPercent = *r.CPUPercent
 	}
 	return sr
+}
+
+// runnerRepoSets loads the repositories runners are restricted to, by
+// runner ID: all runners' when runnerID is 0, else that runner's.
+func runnerRepoSets(ctx context.Context, db bun.IDB, runnerID int64) (map[int64]map[int64]bool, error) {
+	var rows []model.RunnerRepo
+	q := db.NewSelect().Model(&rows)
+	if runnerID != 0 {
+		q = q.Where("runner_id = ?", runnerID)
+	}
+	if err := q.Scan(ctx); err != nil {
+		return nil, err
+	}
+	out := map[int64]map[int64]bool{}
+	for _, r := range rows {
+		if out[r.RunnerID] == nil {
+			out[r.RunnerID] = map[int64]bool{}
+		}
+		out[r.RunnerID][r.RepoID] = true
+	}
+	return out, nil
 }
 
 // schedState snapshots the running jobs.
@@ -97,6 +122,17 @@ func queuedJobs(ctx context.Context, db bun.IDB) ([]scheduler.Job, error) {
 	return out, nil
 }
 
+// lockAssignment serialises job assignment across server nodes (on
+// Postgres) so the limits hold; callers also hold s.ci.assignMu. It comes
+// before any repository CI lock (see lockCIRepo).
+func (s *Server) lockAssignment(ctx context.Context, tx bun.Tx) error {
+	if !s.db.IsPostgres() {
+		return nil
+	}
+	_, err := tx.ExecContext(ctx, "SELECT pg_advisory_xact_lock(7420001)")
+	return err
+}
+
 // assignJob picks a job for the runner and marks it started, atomically.
 func (s *Server) assignJob(ctx context.Context, rn *model.Runner) (*runnerapi.JobSpec, error) {
 	cs, err := s.ciSettings(ctx)
@@ -107,11 +143,8 @@ func (s *Server) assignJob(ctx context.Context, rn *model.Runner) (*runnerapi.Jo
 	defer s.ci.assignMu.Unlock()
 	var spec *runnerapi.JobSpec
 	err = s.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
-		if s.db.IsPostgres() {
-			// Serialise assignment across server nodes so the limits hold.
-			if _, err := tx.ExecContext(ctx, "SELECT pg_advisory_xact_lock(7420001)"); err != nil {
-				return err
-			}
+		if err := s.lockAssignment(ctx, tx); err != nil {
+			return err
 		}
 		st, perRunner, err := s.schedState(ctx, tx)
 		if err != nil {
@@ -121,10 +154,31 @@ func (s *Server) assignJob(ctx context.Context, rn *model.Runner) (*runnerapi.Jo
 		if err != nil || len(queue) == 0 {
 			return err
 		}
+		// Use the admin settings as stored now, not as loaded when the
+		// fetch began: a fetch long-polls, and a runner restricted (or
+		// disabled) meanwhile must not get a job it no longer may run.
+		cur := *rn
+		if err := tx.NewSelect().Model(&cur).Column("disabled", "restrict_repos").WherePK().Scan(ctx); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return nil // removed meanwhile
+			}
+			return err
+		}
+		repos, err := runnerRepoSets(ctx, tx, rn.ID)
+		if err != nil {
+			return err
+		}
 		now := s.now()
-		pick, ok := scheduler.Pick(cs.limits(), toSchedRunner(rn, perRunner[rn.ID], now, cs), st, queue)
+		pick, ok := scheduler.Pick(cs.limits(), toSchedRunner(&cur, perRunner[rn.ID], repos[rn.ID], now, cs), st, queue)
 		if !ok {
 			return nil
+		}
+		// Starting the job is a transition of its run: take the run's
+		// repository lock before touching the job row (see lockCIRepo), so
+		// a cancellation in progress finishes first and the job, then no
+		// longer queued, isn't handed out.
+		if err := s.lockCIRepo(ctx, tx, pick.RepoID); err != nil {
+			return err
 		}
 		token := runnerapi.JobTokenPrefix + auth.RandomToken(24)
 		hash := auth.HashToken(token)
@@ -221,6 +275,10 @@ func (s *Server) jobSpec(ctx context.Context, tx bun.IDB, j *model.Job, token st
 		env["GITHUB_"+name] = str(key)
 		env["TGP_"+name] = str(key)
 	}
+	// tgp commands in the job use TGP_TOKEN only for TGP_HOST.
+	if u := str("server_url"); u != "" {
+		env["TGP_HOST"] = u
+	}
 	spec := &runnerapi.JobSpec{
 		ID: j.ID, RunID: run.ID, RunNumber: run.Number, Attempt: run.Attempt, Repo: repo.Name, Workflow: run.WorkflowName,
 		JobKey: j.Key, Name: j.Name, Image: j.Image, Host: j.Host, Trusted: j.Trusted,
@@ -265,10 +323,14 @@ func (s *Server) waitReasons(ctx context.Context, jobs []*model.Job) (map[int64]
 	if err := s.db.NewSelect().Model(&rows).Scan(ctx); err != nil {
 		return nil, err
 	}
+	repos, err := runnerRepoSets(ctx, s.db, 0)
+	if err != nil {
+		return nil, err
+	}
 	now := s.now()
 	runners := make([]scheduler.Runner, len(rows))
 	for i, r := range rows {
-		runners[i] = toSchedRunner(r, perRunner[r.ID], now, cs)
+		runners[i] = toSchedRunner(r, perRunner[r.ID], repos[r.ID], now, cs)
 	}
 	for _, j := range queued {
 		out[j.ID] = scheduler.WaitReason(cs.limits(), runners, st, schedJob(j))
@@ -286,8 +348,9 @@ const queueTimeout = 24 * time.Hour
 const cancelGrace = 2 * time.Minute
 
 // ciJanitor enforces time limits the runners can't: lost runners, jobs
-// past their timeout, runners that ignore cancellation, stale queues and
-// log retention. It's idempotent and safe to run on every server node.
+// past their timeout, runners that ignore cancellation, stale queues, log
+// and storage retention, and deletes stored blobs once due (purgeBlobs).
+// It's idempotent and safe to run on every server node.
 func (s *Server) ciJanitor(ctx context.Context) error {
 	cs, err := s.ciSettings(ctx)
 	if err != nil {
@@ -310,7 +373,14 @@ func (s *Server) ciJanitor(ctx context.Context) error {
 			// Ask the runner to stop; it reports timed_out itself.
 			j.CancelRequested, j.CancelledAt = true, &now
 			j.FailureReason = fmt.Sprintf("The job exceeded its %d minute timeout", j.TimeoutMinutes)
-			if _, err := s.db.NewUpdate().Model(j).Column("cancel_requested", "cancelled_at", "failure_reason").WherePK().Exec(ctx); err != nil {
+			// Only if it's still this execution: not finished, requeued or
+			// reassigned since it was read.
+			q := s.db.NewUpdate().Model(j).Column("cancel_requested", "cancelled_at", "failure_reason").WherePK().
+				Where("status = ? AND NOT cancel_requested", model.JobInProgress)
+			if j.RunnerID != nil {
+				q = q.Where("runner_id = ?", *j.RunnerID)
+			}
+			if _, err := q.Exec(ctx); err != nil {
 				return err
 			}
 			continue
@@ -341,6 +411,11 @@ func (s *Server) ciJanitor(ctx context.Context) error {
 		}
 		changed = true
 	}
+	if n, err := s.reconcileRuns(ctx); err != nil {
+		return fmt.Errorf("reconcile runs: %w", err)
+	} else if n > 0 {
+		changed = true
+	}
 	if changed {
 		s.ci.wake.notify()
 		s.ci.logs.notify()
@@ -353,12 +428,16 @@ func (s *Server) ciJanitor(ctx context.Context) error {
 	if _, err := s.db.NewDelete().Model((*model.RunnerToken)(nil)).Where("expires_at < ? AND used_at IS NULL", now.Add(-24*time.Hour)).Exec(ctx); err != nil {
 		return err
 	}
-	// Storage retention: expired artifacts, unused caches, cache quotas.
-	// Blob deletes may be slow (S3), so this runs at most once a minute.
+	// Storage retention: blobs due for deletion, expired artifacts,
+	// unused caches, cache quotas. Blob deletes may be slow (S3), so this
+	// runs at most once a minute.
 	if last := s.ci.lastRetention.Load(); last != 0 && now.Sub(time.Unix(0, last)) < time.Minute {
 		return nil
 	}
 	s.ci.lastRetention.Store(now.UnixNano())
+	if _, err := s.purgeBlobs(ctx); err != nil {
+		return fmt.Errorf("blob deletions: %w", err)
+	}
 	if err := s.expireArtifacts(ctx); err != nil {
 		return fmt.Errorf("artifact retention: %w", err)
 	}
@@ -374,13 +453,85 @@ func (s *Server) ciJanitor(ctx context.Context) error {
 	return nil
 }
 
+// reconcileRuns repairs runs a lost transition left stuck (the state
+// machine serialises transitions, but a database from before that, or a
+// bug, may hold such runs): an active run none of whose jobs is queued or
+// running can only move on through advanceRun, which queues the pending
+// jobs whose needs are done or completes the run; and a concurrency group
+// with a waiting run but no active one starts its oldest waiting run. It
+// returns how many runs and groups it repaired.
+func (s *Server) reconcileRuns(ctx context.Context) (int, error) {
+	var stuck []*model.WorkflowRun
+	if err := s.db.NewSelect().Model(&stuck).
+		Where("wr.status IN (?)", bun.List([]string{model.RunQueued, model.RunInProgress})).
+		Where("NOT EXISTS (SELECT 1 FROM jobs AS j WHERE j.run_id = wr.id AND j.attempt = wr.attempt AND j.status IN (?))",
+			bun.List([]string{model.JobQueued, model.JobInProgress})).
+		Order("wr.id").Limit(500).Scan(ctx); err != nil {
+		return 0, err
+	}
+	n := 0
+	for _, run := range stuck {
+		moved := false
+		if err := s.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+			if err := s.lockRun(ctx, tx, run); err != nil {
+				return err
+			}
+			was := run.Status
+			queued, err := s.advanceRun(ctx, tx, run)
+			moved = queued || run.Status != was
+			return err
+		}); err != nil {
+			return n, err
+		}
+		if moved {
+			s.log.Warn("ci: repaired a stuck run", "run_id", run.ID, "status", run.Status)
+			n++
+		}
+	}
+	var groups []struct {
+		RepoID int64  `bun:"repo_id"`
+		Group  string `bun:"concurrency_group"`
+	}
+	if err := s.db.NewSelect().Model((*model.WorkflowRun)(nil)).ColumnExpr("DISTINCT wr.repo_id, wr.concurrency_group").
+		Where("wr.status = ? AND wr.concurrency_group <> ''", model.RunWaiting).
+		Where("NOT EXISTS (SELECT 1 FROM workflow_runs AS a WHERE a.repo_id = wr.repo_id AND a.concurrency_group = wr.concurrency_group AND a.status IN (?))",
+			bun.List([]string{model.RunQueued, model.RunInProgress})).
+		OrderExpr("wr.repo_id, wr.concurrency_group").Limit(500).Scan(ctx, &groups); err != nil {
+		return n, err
+	}
+	for _, g := range groups {
+		started := false
+		if err := s.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+			if err := s.lockCIRepo(ctx, tx, g.RepoID); err != nil {
+				return err
+			}
+			var err error
+			started, err = s.releaseGroup(ctx, tx, g.RepoID, g.Group)
+			return err
+		}); err != nil {
+			return n, err
+		}
+		if started {
+			s.log.Warn("ci: released an idle concurrency group", "repo_id", g.RepoID, "group", g.Group)
+			n++
+		}
+	}
+	return n, nil
+}
+
 // RunCIJanitor runs one janitor pass (tests).
 func (s *Server) RunCIJanitor(ctx context.Context) error { return s.ciJanitor(ctx) }
 
-// StartBackground runs the CI janitor until ctx ends.
+// StartBackground runs the webhook worker and the CI janitor until ctx
+// ends. Serve waits for them (see waitBackground) before returning.
 func (s *Server) StartBackground(ctx context.Context) {
-	go s.runHookWorker(ctx)
+	s.bg.Add(2)
 	go func() {
+		defer s.bg.Done()
+		s.runHookWorker(ctx)
+	}()
+	go func() {
+		defer s.bg.Done()
 		t := time.NewTicker(10 * time.Second)
 		defer t.Stop()
 		for {

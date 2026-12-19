@@ -354,7 +354,18 @@ func (s *Server) reviewerIDs(ctx context.Context, db bun.IDB, repo *model.Repo, 
 	return ids, nil
 }
 
-func (s *Server) existingOpenPull(ctx context.Context, db bun.IDB, repoID int64, head, base string, except int64) (int64, error) {
+// existingOpenPull is the number of an open pull request from head into
+// base other than except, or 0. Call it in the transaction that opens one:
+// on Postgres it locks the repository row until the transaction ends, so
+// two transactions can't both see none and both open one. (SQLite runs one
+// transaction at a time anyway.)
+func (s *Server) existingOpenPull(ctx context.Context, tx bun.Tx, repoID int64, head, base string, except int64) (int64, error) {
+	if s.db.IsPostgres() {
+		if _, err := tx.ExecContext(ctx, "SELECT id FROM repos WHERE id = ? FOR UPDATE", repoID); err != nil {
+			return 0, err
+		}
+	}
+	db := tx
 	var n int64
 	err := db.NewSelect().TableExpr("pull_requests AS pr").ColumnExpr("i.number").Join("JOIN issues AS i ON i.id = pr.issue_id").
 		Where("pr.repo_id = ? AND pr.head_branch = ? AND pr.base_branch = ? AND i.state = ? AND i.id <> ?", repoID, head, base, model.StateOpen, except).
@@ -557,6 +568,16 @@ func (a *api) UpdatePull(ctx context.Context, req apigen.UpdatePullRequestObject
 			if err := addEvent(ctx, tx, issue.ID, user, evBaseChanged, map[string]any{"from": pr.BaseBranch, "to": nb}); err != nil {
 				return err
 			}
+			// Approvals were given for the diff against the old base; the
+			// new base can bring in unreviewed commits. Dismiss them where
+			// the new base's rule dismisses stale approvals.
+			if rule, err := a.s.ruleFor(ctx, tx, pc.repo.ID, nb); err != nil {
+				return err
+			} else if rule != nil && rule.DismissStaleApprovals {
+				if err := dismissApprovalsForBaseChange(ctx, tx, issue.ID, user, pr.BaseBranch, nb); err != nil {
+					return err
+				}
+			}
 			pr.BaseBranch, pr.Mergeable = nb, "unknown"
 		}
 		if b.Draft != nil && *b.Draft != pr.Draft {
@@ -655,7 +676,7 @@ func (s *Server) setReviewers(ctx context.Context, tx bun.Tx, pc *pullCtx, user 
 		have[id] = true
 	}
 	wantSet := map[int64]bool{}
-	uc := s.users()
+	uc := s.usersIn(tx)
 	for _, id := range want {
 		wantSet[id] = true
 		if !have[id] {
@@ -1237,12 +1258,14 @@ func (a *api) DismissReview(ctx context.Context, req apigen.DismissReviewRequest
 	user := mustPrincipal(ctx).User
 	now := time.Now().UTC()
 	msg := strings.TrimSpace(req.Body.Message)
+	// Before the transaction: with SQLite's single connection, a query
+	// outside the transaction would wait for it forever.
+	reviewer := a.s.users().summary(ctx, r.AuthorID).Username
 	err = a.s.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
 		r.Dismissed, r.DismissedByID, r.DismissMessage, r.DismissedAt = true, &user.ID, msg, &now
 		if _, err := tx.NewUpdate().Model(r).Column("dismissed", "dismissed_by_id", "dismiss_message", "dismissed_at").WherePK().Exec(ctx); err != nil {
 			return err
 		}
-		reviewer := a.s.users().summary(ctx, r.AuthorID).Username
 		return addEvent(ctx, tx, pc.issue.ID, user, evReviewDismissed, map[string]any{"reviewer": reviewer, "message": msg, "review_id": r.ID})
 	})
 	if err != nil {
@@ -1432,7 +1455,9 @@ func (a *api) UpdatePullBranch(ctx context.Context, req apigen.UpdatePullBranchR
 		return nil, err
 	}
 	old := pc.pr.HeadSHA
-	if err := a.s.setHead(ctx, pc.g, pc.pr, pc.issue.Number, user, commit, evBranchUpdated); err != nil {
+	// errHeadMoved means the stored head was stale; the sync below still
+	// moves it to the branch's tip.
+	if err := a.s.setHead(ctx, pc.g, pc.pr, pc.issue.Number, user, commit, evBranchUpdated); err != nil && !errors.Is(err, errHeadMoved) {
 		return nil, err
 	}
 	// Other pull requests from the same branch, and pushed_at.
@@ -1465,4 +1490,33 @@ func (a *api) DeleteBranch(ctx context.Context, req apigen.DeleteBranchRequestOb
 		return nil, err
 	}
 	return apigen.DeleteBranch204Response{}, nil
+}
+
+// dismissApprovalsForBaseChange dismisses every active approval on a pull
+// request whose base moved from one branch to another.
+func dismissApprovalsForBaseChange(ctx context.Context, tx bun.IDB, issueID int64, user *model.User, from, to string) error {
+	var rs []model.Review
+	if err := tx.NewSelect().Model(&rs).Where("issue_id = ? AND state = ? AND dismissed = ?", issueID, model.ReviewApproved, false).Scan(ctx); err != nil {
+		return err
+	}
+	now := time.Now().UTC()
+	msg := fmt.Sprintf("The base branch changed from %s to %s.", from, to)
+	for i := range rs {
+		r := &rs[i]
+		r.Dismissed, r.DismissedByID, r.DismissMessage, r.DismissedAt = true, &user.ID, msg, &now
+		if _, err := tx.NewUpdate().Model(r).Column("dismissed", "dismissed_by_id", "dismiss_message", "dismissed_at").WherePK().Exec(ctx); err != nil {
+			return err
+		}
+		// Look the reviewer up through tx: with SQLite's single connection
+		// a query outside the transaction would wait for it.
+		reviewer := "ghost"
+		var author model.User
+		if err := tx.NewSelect().Model(&author).Column("username").Where("id = ?", r.AuthorID).Scan(ctx); err == nil {
+			reviewer = author.Username
+		}
+		if err := addEvent(ctx, tx, issueID, user, evReviewDismissed, map[string]any{"reviewer": reviewer, "message": msg, "review_id": r.ID}); err != nil {
+			return err
+		}
+	}
+	return nil
 }

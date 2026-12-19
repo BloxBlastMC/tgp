@@ -3,7 +3,9 @@ package server
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -13,7 +15,9 @@ import (
 	"time"
 
 	"git.taile67276.ts.net/BloxBlast/tgp/internal/api/apigen"
+	"git.taile67276.ts.net/BloxBlast/tgp/internal/apierr"
 	"git.taile67276.ts.net/BloxBlast/tgp/internal/ci/runnerapi"
+	"git.taile67276.ts.net/BloxBlast/tgp/internal/model"
 )
 
 func init() { fetchWait = 200 * time.Millisecond }
@@ -271,7 +275,8 @@ jobs:
 	if j3.Git.URL != "/game.git" || j3.Git.SHA != r.HeadSha || !strings.HasPrefix(j3.Git.Token, runnerapi.JobTokenPrefix) {
 		t.Fatalf("git source: %+v", j3.Git)
 	}
-	if j3.Env["GITHUB_REPOSITORY"] != "game" || j3.Env["TGP_RUN_NUMBER"] != "1" || j3.Env["GITHUB_REF_NAME"] != "main" {
+	if j3.Env["GITHUB_REPOSITORY"] != "game" || j3.Env["TGP_RUN_NUMBER"] != "1" || j3.Env["GITHUB_REF_NAME"] != "main" ||
+		j3.Env["TGP_HOST"] == "" || j3.Env["TGP_HOST"] != j3.Env["TGP_SERVER_URL"] {
 		t.Fatalf("env: %v", j3.Env)
 	}
 	// The admin view shows the busy runner and its job.
@@ -372,6 +377,10 @@ func TestCIJanitor(t *testing.T) {
 		rn.complete(j.ID, "success", nil)
 		j = rn.mustFetch()
 	}
+	// It had started: it logged a line.
+	if res := rn.post(fmt.Sprintf("/jobs/%d/logs", j.ID), runnerapi.LogRequest{First: 1, Lines: []runnerapi.LogLine{{Text: "setting up"}}}); res.status != 200 {
+		t.Fatalf("log: %d %s", res.status, res.body)
+	}
 	clock = clock.Add(time.Minute)
 	if hb := rn.heartbeat(999); len(hb.Unknown) != 1 || hb.Unknown[0] != 999 {
 		t.Fatalf("unknown: %+v", hb)
@@ -381,6 +390,27 @@ func TestCIJanitor(t *testing.T) {
 	if job.Conclusion == nil || !strings.Contains(*job.FailureReason, "lost the job") {
 		t.Fatalf("restarted runner: %+v", job)
 	}
+
+	// A job the runner never logged anything for most likely never reached
+	// it (a lost fetch response): it is queued again, not failed.
+	p.commit("main", "z", "2", "Once more")
+	j = rn.mustFetch()
+	for j.JobKey != "lost" {
+		rn.complete(j.ID, "success", nil)
+		j = rn.mustFetch()
+	}
+	clock = clock.Add(time.Minute)
+	rn.heartbeat()
+	var requeued apigen.Job
+	p.admin.mustDo("GET", "/repos/game/jobs/"+itoa(j.ID), nil, 200).decode(t, &requeued)
+	if requeued.Status != "queued" || requeued.Conclusion != nil {
+		t.Fatalf("never-started job: status %s conclusion %v", requeued.Status, requeued.Conclusion)
+	}
+	again := rn.mustFetch()
+	if again.ID != j.ID || again.Git.Token == j.Git.Token {
+		t.Fatalf("requeued job not reassigned with a fresh token: %d vs %d", again.ID, j.ID)
+	}
+	rn.complete(again.ID, "success", nil)
 }
 
 func TestCINeedsOutputsFailFastAndRerun(t *testing.T) {
@@ -784,5 +814,163 @@ func TestRunnerRegistrationTokenSingleUse(t *testing.T) {
 	p.admin.mustDo("GET", "/admin/runners", nil, 200).decode(t, &list)
 	if ok != 1 || len(list.Runners) != 1 {
 		t.Fatalf("%d registrations succeeded, %d runners exist; want 1", ok, len(list.Runners))
+	}
+}
+
+// A runner's retry can race the original upload of the same lines. The
+// loser must get a retryable error and leave the winner's chunk intact.
+func TestCILogUploadRace(t *testing.T) {
+	p := newPREnv(t)
+	p.commit("main", ".tgp/workflows/ci.yml", quickWF, "CI")
+	rn := p.registerRunner(p.admin, "r1", 1)
+	spec := rn.mustFetch()
+	ctx := context.Background()
+	load := func() *model.Job {
+		j := new(model.Job)
+		if err := p.db.NewSelect().Model(j).Where("id = ?", spec.ID).Scan(ctx); err != nil {
+			t.Fatal(err)
+		}
+		return j
+	}
+	// Both requests load the job before either stores its lines.
+	a, b := load(), load()
+	req := &runnerapi.LogRequest{First: 1, Lines: []runnerapi.LogLine{{Step: 0, T: time.Now(), Text: "hello"}}}
+	if _, err := p.srv.appendLogs(ctx, a, req); err != nil {
+		t.Fatal(err)
+	}
+	_, err := p.srv.appendLogs(ctx, b, req)
+	var ae *apierr.Error
+	if !errors.As(err, &ae) || ae.Status != http.StatusServiceUnavailable {
+		t.Fatalf("losing upload: %v, want a retryable 503", err)
+	}
+	// The retry, with a fresh view of the job, sees its lines are stored.
+	resp, err := p.srv.appendLogs(ctx, load(), req)
+	if err != nil || resp.Next != 2 {
+		t.Fatalf("retry: %+v %v", resp, err)
+	}
+	var logs apigen.JobLogs
+	p.tom.mustDo("GET", fmt.Sprintf("/repos/game/jobs/%d/logs", spec.ID), nil, 200).decode(t, &logs)
+	if len(logs.Lines) != 1 || logs.Lines[0].Text != "hello" {
+		t.Fatalf("stored logs after the race: %+v", logs.Lines)
+	}
+}
+
+// A runner restricted to some repositories only gets their jobs, container
+// and host jobs alike, whatever it reports about itself: a stolen runner
+// token yields nothing beyond those repositories.
+func TestCIRunnerRepoRestriction(t *testing.T) {
+	p := newPREnv(t)
+	// vault has a host job that uses a secret; game has a plain job.
+	p.admin.mustDo("POST", "/repos", map[string]any{"name": "vault", "auto_init": true}, 201)
+	p.mia.mustDo("PUT", "/repos/vault/secrets/KEY", map[string]any{"value": "vault-secret"}, 200)
+	vdir := p.g.clone("vault", p.miaToken)
+	writeFile(t, vdir, ".tgp/workflows/img.yml", "name: Img\non: push\njobs:\n  img:\n    container: none\n    steps: [{run: 'echo ${{ secrets.KEY }}'}]\n")
+	p.g.must(vdir, "add", ".")
+	p.g.must(vdir, "commit", "-qm", "Image")
+	p.g.must(vdir, "push", "-q", "origin", "HEAD")
+
+	rn := p.registerRunner(p.admin, "builder", 4)
+	path := "/admin/runners/" + itoa(rn.id)
+	var info apigen.Runner
+	p.admin.mustDo("GET", path, nil, 200).decode(t, &info)
+	if !info.AllRepos || len(info.Repos) != 0 {
+		t.Fatalf("new runner should be unrestricted: %+v", info)
+	}
+	// Names are validated (nothing changes on error); only admins may restrict.
+	p.admin.mustDo("PATCH", path, map[string]any{"repos": []string{"game", "nope"}}, 404)
+	p.mia.mustDo("PATCH", path, map[string]any{"repos": []string{"game"}}, 403)
+	p.admin.mustDo("GET", path, nil, 200).decode(t, &info)
+	if !info.AllRepos {
+		t.Fatalf("failed update changed the runner: %+v", info)
+	}
+	p.admin.mustDo("PATCH", path, map[string]any{"repos": []string{"GAME", "game"}}, 200).decode(t, &info)
+	if info.AllRepos || fmt.Sprint(info.Repos) != "[game]" {
+		t.Fatalf("restricted: %+v", info)
+	}
+
+	// The runner claims every label and accepts all host jobs; the vault job
+	// still never reaches it.
+	fetch := func() *runnerapi.JobSpec {
+		t.Helper()
+		res := rn.post("/fetch", runnerapi.FetchRequest{Capacity: 4, Labels: []string{"linux", "host"}, HostMode: runnerapi.HostAll})
+		switch res.status {
+		case 204:
+			return nil
+		case 200:
+			var out runnerapi.FetchResponse
+			res.decode(t, &out)
+			return out.Job
+		}
+		t.Fatalf("fetch: %d %s", res.status, res.body)
+		return nil
+	}
+	if j := fetch(); j != nil {
+		t.Fatalf("restricted runner got %s's job %s", j.Repo, j.Name)
+	}
+	var vrun apigen.WorkflowRunDetail
+	p.admin.mustDo("GET", "/repos/vault/runs/1", nil, 200).decode(t, &vrun)
+	if len(vrun.Jobs) != 1 || vrun.Jobs[0].WaitReason == nil || !strings.Contains(*vrun.Jobs[0].WaitReason, "restricted to other repositories") {
+		t.Fatalf("vault wait reason: %+v", vrun.Jobs)
+	}
+	p.commit("main", ".tgp/workflows/ci.yml", quickWF, "CI")
+	j := fetch()
+	if j == nil || j.Repo != "game" {
+		t.Fatalf("restricted runner should get game's job: %+v", j)
+	}
+	rn.complete(j.ID, "success", nil)
+	if j := fetch(); j != nil {
+		t.Fatalf("restricted runner got %s's job %s", j.Repo, j.Name)
+	}
+
+	// The change is audited, and listed.
+	var audit struct {
+		Entries []apigen.AuditEntry
+	}
+	p.admin.mustDo("GET", "/admin/audit-log?action=runner.update", nil, 200).decode(t, &audit)
+	if len(audit.Entries) != 1 || audit.Entries[0].Target != "builder" ||
+		fmt.Sprint(audit.Entries[0].Details["repos"]) != "map[from:all to:[game]]" {
+		t.Fatalf("audit: %+v", audit.Entries)
+	}
+	var list apigen.RunnerList
+	p.admin.mustDo("GET", "/admin/runners", nil, 200).decode(t, &list)
+	if len(list.Runners) != 1 || list.Runners[0].AllRepos || fmt.Sprint(list.Runners[0].Repos) != "[game]" {
+		t.Fatalf("list: %+v", list.Runners)
+	}
+
+	// A restriction outlives its repositories: deleting the only one leaves
+	// a runner that runs nothing, not one that runs everything.
+	p.admin.mustDo("POST", "/repos", map[string]any{"name": "scratch", "auto_init": true}, 201)
+	p.admin.mustDo("PATCH", path, map[string]any{"repos": []string{"scratch"}}, 200)
+	p.admin.mustDo("DELETE", "/repos/scratch", nil, 204)
+	p.admin.mustDo("GET", path, nil, 200).decode(t, &info)
+	if info.AllRepos || len(info.Repos) != 0 {
+		t.Fatalf("after deleting its repository: %+v", info)
+	}
+	p.commit("main", "x.txt", "1", "More")
+	if j := fetch(); j != nil {
+		t.Fatalf("runner restricted to a deleted repository got %s's job %s", j.Repo, j.Name)
+	}
+
+	// An empty list lifts the restriction; then the vault job (and its
+	// secret) goes to the runner like before.
+	// An empty list is refused rather than read as "all": lifting the
+	// restriction takes all_repos.
+	p.admin.mustDo("PATCH", path, map[string]any{"repos": []string{}}, 422)
+	p.admin.mustDo("PATCH", path, map[string]any{"all_repos": false}, 422)
+	p.admin.mustDo("PATCH", path, map[string]any{"all_repos": true, "repos": []string{"game"}}, 422)
+	p.admin.mustDo("PATCH", path, map[string]any{"all_repos": true}, 200).decode(t, &info)
+	if !info.AllRepos || len(info.Repos) != 0 {
+		t.Fatalf("unrestricted: %+v", info)
+	}
+	seen := map[string]bool{}
+	for j := fetch(); j != nil; j = fetch() {
+		seen[j.Repo] = true
+		if j.Repo == "vault" && j.Secrets["KEY"] != "vault-secret" {
+			t.Fatalf("vault secrets: %v", j.Secrets)
+		}
+		rn.complete(j.ID, "success", nil)
+	}
+	if !seen["vault"] || !seen["game"] {
+		t.Fatalf("unrestricted runner got jobs of %v", seen)
 	}
 }

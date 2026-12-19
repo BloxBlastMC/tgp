@@ -47,11 +47,19 @@ const (
 
 // userCache batches user lookups while building responses.
 type userCache struct {
-	s *Server
-	m map[int64]*model.User
+	s  *Server
+	db bun.IDB
+	m  map[int64]*model.User
 }
 
-func (s *Server) users() *userCache { return &userCache{s: s, m: map[int64]*model.User{}} }
+func (s *Server) users() *userCache { return s.usersIn(s.db) }
+
+// usersIn is users for code running in a transaction: lookups go through
+// db (the transaction). With SQLite's single connection, a lookup through
+// the pool would wait for the transaction forever.
+func (s *Server) usersIn(db bun.IDB) *userCache {
+	return &userCache{s: s, db: db, m: map[int64]*model.User{}}
+}
 
 func (c *userCache) load(ctx context.Context, ids ...int64) error {
 	var missing []int64
@@ -65,7 +73,7 @@ func (c *userCache) load(ctx context.Context, ids ...int64) error {
 		return nil
 	}
 	var us []model.User
-	if err := c.s.db.NewSelect().Model(&us).Where("id IN (?)", bun.List(missing)).Scan(ctx); err != nil {
+	if err := c.db.NewSelect().Model(&us).Where("id IN (?)", bun.List(missing)).Scan(ctx); err != nil {
 		return err
 	}
 	for i := range us {
@@ -564,6 +572,13 @@ func (s *Server) syncHeads(ctx context.Context, g *git.Repo, repo *model.Repo, a
 		if err != nil {
 			return err
 		}
+		// Hooks for successive pushes can run out of order: if the branch
+		// was pushed again since, that push's hook has the last word.
+		if len(rows) > 0 {
+			if tip, err := g.RefCommit(ctx, branchRef(branch)); err != nil || tip != "" {
+				return err
+			}
+		}
 		for i := range rows {
 			pr, open := &rows[i].PullRequest, rows[i].State == model.StateOpen
 			err := s.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
@@ -591,12 +606,23 @@ func (s *Server) syncHeads(ctx context.Context, g *git.Repo, repo *model.Repo, a
 	if err != nil {
 		return err
 	}
+	// Hooks for successive pushes can run out of order. Checked after
+	// loading the rows: a newer push either moved the branch already (skip
+	// here) or will still move the heads, and setHead's compare-and-swap
+	// against the loaded head keeps this older update from overwriting it.
+	if len(rows) > 0 {
+		if tip, err := g.RefCommit(ctx, branchRef(branch)); err != nil || tip != u.New {
+			return err
+		}
+	}
 	for i := range rows {
 		pr := &rows[i].PullRequest
 		if pr.HeadSHA == u.New && !pr.HeadDeleted {
 			continue
 		}
-		if err := s.setHead(ctx, g, pr, rows[i].Number, actor, u.New, evPushed); err != nil {
+		if err := s.setHead(ctx, g, pr, rows[i].Number, actor, u.New, evPushed); errors.Is(err, errHeadMoved) {
+			continue
+		} else if err != nil {
 			return err
 		}
 		var title string
@@ -608,7 +634,13 @@ func (s *Server) syncHeads(ctx context.Context, g *git.Repo, repo *model.Repo, a
 	return nil
 }
 
-// setHead moves a pull request's head to sha and records why.
+// errHeadMoved is returned by setHead when the pull request's head changed
+// since pr was loaded.
+var errHeadMoved = errors.New("the pull request's head changed")
+
+// setHead moves a pull request's head to sha and records why. It only moves
+// it from pr.HeadSHA as loaded; if something else moved it since, it changes
+// nothing and returns errHeadMoved.
 func (s *Server) setHead(ctx context.Context, g *git.Repo, pr *model.PullRequest, number int64, actor *model.User, sha, why string) error {
 	before, wasDeleted := pr.HeadSHA, pr.HeadDeleted
 	data := map[string]any{"before": before, "after": sha}
@@ -625,12 +657,20 @@ func (s *Server) setHead(ctx context.Context, g *git.Repo, pr *model.PullRequest
 	} else {
 		data = map[string]any{"commit": sha}
 	}
-	if err := g.UpdateRef(ctx, pullRef(number), sha, ""); err != nil {
-		return err
-	}
-	return s.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
-		pr.HeadSHA, pr.HeadDeleted = sha, false
-		if _, err := tx.NewUpdate().Model(pr).Column("head_sha", "head_deleted").WherePK().Exec(ctx); err != nil {
+	err := s.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+		res, err := tx.NewUpdate().Model((*model.PullRequest)(nil)).Set("head_sha = ?", sha).Set("head_deleted = FALSE").
+			Where("issue_id = ? AND head_sha = ?", pr.IssueID, before).Exec(ctx)
+		if err != nil {
+			return err
+		}
+		if n, err := res.RowsAffected(); err != nil {
+			return err
+		} else if n == 0 {
+			return errHeadMoved
+		}
+		// The row stays locked until commit, so concurrent moves of this
+		// pull request update its ref in the same order as the row.
+		if err := g.UpdateRef(ctx, pullRef(number), sha, ""); err != nil {
 			return err
 		}
 		if wasDeleted {
@@ -643,6 +683,10 @@ func (s *Server) setHead(ctx context.Context, g *git.Repo, pr *model.PullRequest
 		}
 		return touchIssue(ctx, tx, pr.IssueID)
 	})
+	if err == nil {
+		pr.HeadSHA, pr.HeadDeleted = sha, false
+	}
+	return err
 }
 
 func (s *Server) syncBases(ctx context.Context, g *git.Repo, repo *model.Repo, actor *model.User, branch string, u githook.Update) error {

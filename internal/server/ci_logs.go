@@ -4,6 +4,8 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -23,6 +25,7 @@ import (
 	"git.taile67276.ts.net/BloxBlast/tgp/internal/ci/runnerapi"
 	"git.taile67276.ts.net/BloxBlast/tgp/internal/model"
 	"git.taile67276.ts.net/BloxBlast/tgp/internal/storage"
+	"git.taile67276.ts.net/BloxBlast/tgp/internal/users"
 )
 
 // Logs are stored in chunks, one blob per runner upload, indexed by
@@ -31,8 +34,26 @@ import (
 //	<step>\t<unix nanoseconds>\t<text>\n
 const maxLogLineBytes = 64 << 10
 
-func logChunkKey(jobID int64, seq int) string { return fmt.Sprintf("ci-logs/%d/%06d", jobID, seq) }
-func logPrefix(jobID int64) string            { return fmt.Sprintf("ci-logs/%d", jobID) }
+// logPrefixRoot is the start of every log chunk's storage key.
+const logPrefixRoot = "ci-logs/"
+
+func logChunkKey(jobID int64, seq int) string {
+	return fmt.Sprintf(logPrefixRoot+"%d/%06d", jobID, seq)
+}
+
+// chunkBlobKey is where a stored chunk's lines are.
+func chunkBlobKey(c *model.JobLogChunk) string {
+	if c.BlobKey != "" {
+		return c.BlobKey
+	}
+	return logChunkKey(c.JobID, c.Seq)
+}
+
+// errConcurrentLogUpload is retryable (503): a retried upload that raced
+// the original finds its lines stored when it tries again.
+var errConcurrentLogUpload = apierr.New(http.StatusServiceUnavailable, apierr.CodeUnavailable, "concurrent log upload; retry")
+
+func logPrefix(jobID int64) string { return logPrefixRoot + strconv.FormatInt(jobID, 10) }
 
 func cleanLogText(s string) string {
 	s = strings.ReplaceAll(strings.ReplaceAll(s, "\r\n", "\n"), "\r", "")
@@ -98,7 +119,13 @@ func (s *Server) appendLogs(ctx context.Context, j *model.Job, req *runnerapi.Lo
 	}
 	seq := chunks + 1
 	size := int64(buf.Len())
-	if err := s.store.Put(ctx, logChunkKey(j.ID, seq), &buf, int64(buf.Len())); err != nil {
+	// A key of its own per attempt: a runner's retry can race a request
+	// that is still running, and the loser must not overwrite or delete
+	// the winner's chunk.
+	var suffix [6]byte
+	_, _ = rand.Read(suffix[:])
+	key := logChunkKey(j.ID, seq) + "-" + hex.EncodeToString(suffix[:])
+	if err := s.store.Put(ctx, key, &buf, int64(buf.Len())); err != nil {
 		return nil, err
 	}
 	err = s.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
@@ -109,13 +136,18 @@ func (s *Server) appendLogs(ctx context.Context, j *model.Job, req *runnerapi.Lo
 			return err
 		}
 		if n, _ := res.RowsAffected(); n == 0 {
-			return apierr.Conflict("concurrent log upload; retry")
+			return errConcurrentLogUpload
 		}
-		_, err = tx.NewInsert().Model(&model.JobLogChunk{JobID: j.ID, Seq: seq, FirstLine: next, LineCount: count, Bytes: size, CreatedAt: s.now()}).Exec(ctx)
+		_, err = tx.NewInsert().Model(&model.JobLogChunk{JobID: j.ID, Seq: seq, FirstLine: next, LineCount: count, Bytes: size, BlobKey: key, CreatedAt: s.now()}).Exec(ctx)
+		if err != nil && users.IsUniqueViolation(err) {
+			return errConcurrentLogUpload
+		}
 		return err
 	})
 	if err != nil {
-		_ = s.store.Delete(ctx, logChunkKey(j.ID, seq))
+		// Nothing references the chunk (its key is this attempt's own):
+		// delete it at once.
+		_ = s.store.Delete(context.WithoutCancel(ctx), key)
 		return nil, err
 	}
 	j.LogLines += int64(count)
@@ -148,7 +180,7 @@ func (s *Server) readLogs(ctx context.Context, j *model.Job, after int64, limit 
 	lines = []apigen.LogLine{}
 	next = after
 	for _, c := range chunks {
-		rc, err := s.store.Get(ctx, logChunkKey(src, c.Seq))
+		rc, err := s.store.Get(ctx, chunkBlobKey(&c))
 		if errors.Is(err, storage.ErrNotFound) {
 			continue // expired
 		}
@@ -200,14 +232,25 @@ func (s *Server) expireLogs(ctx context.Context, cutoff time.Time) error {
 		return err
 	}
 	for _, j := range jobs {
-		if err := s.store.DeletePrefix(ctx, logPrefix(j.ID)); err != nil {
-			return err
-		}
-		if _, err := s.db.NewDelete().Model((*model.JobLogChunk)(nil)).Where("job_id = ?", j.ID).Exec(ctx); err != nil {
-			return err
-		}
-		if _, err := s.db.NewUpdate().Model((*model.Job)(nil)).Set("logs_deleted = TRUE").
-			Where("id = ? OR reused_from_id = ?", j.ID, j.ID).Exec(ctx); err != nil {
+		// The job has completed, so nothing writes under its prefix
+		// again, and job IDs are never reused: the chunks' blobs (and
+		// any a failed upload left behind) are deleted after the grace
+		// period (see deletePrefixesLater).
+		err := s.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+			res, err := tx.NewUpdate().Model((*model.Job)(nil)).Set("logs_deleted = TRUE").
+				Where("(id = ? OR reused_from_id = ?) AND NOT logs_deleted", j.ID, j.ID).Exec(ctx)
+			if err != nil {
+				return err
+			}
+			if n, _ := res.RowsAffected(); n == 0 {
+				return nil // expired concurrently (another server node)
+			}
+			if _, err := tx.NewDelete().Model((*model.JobLogChunk)(nil)).Where("job_id = ?", j.ID).Exec(ctx); err != nil {
+				return err
+			}
+			return s.deletePrefixesLater(ctx, tx, logPrefix(j.ID))
+		})
+		if err != nil {
 			return err
 		}
 	}
@@ -307,6 +350,8 @@ func (s *Server) streamJobLogs(w http.ResponseWriter, r *http.Request) {
 		select {
 		case <-ctx.Done():
 			return
+		case <-s.draining.Done():
+			return // shutting down; the browser reconnects with Last-Event-ID
 		case <-wake:
 		case <-time.After(2 * time.Second): // other server nodes don't notify us
 		case <-ping.C:

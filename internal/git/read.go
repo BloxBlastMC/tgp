@@ -321,12 +321,23 @@ type BlameRange struct {
 	Lines     []string  `json:"lines"`
 }
 
-// Blame annotates path at commit.
-func (r *Repo) Blame(ctx context.Context, commit, path string) ([]BlameRange, error) {
-	if typ, err := r.ObjectType(ctx, commit, path); err != nil {
+// Blame annotates path at commit. Files over maxBytes fail with
+// ErrTooLarge: porcelain output and the parsed ranges take several times
+// the file's size in memory.
+func (r *Repo) Blame(ctx context.Context, commit, path string, maxBytes int64) ([]BlameRange, error) {
+	info, err := r.g.runEnv(ctx, r.Path, nil, strings.NewReader(objectSpec(commit, path)+"\n"), "cat-file", "--batch-check=%(objecttype) %(objectsize)")
+	if err != nil {
 		return nil, err
-	} else if typ != "blob" {
+	}
+	f := strings.Fields(string(info))
+	if len(f) < 2 || f[1] == "missing" {
+		return nil, ErrNotFound
+	}
+	if f[0] != "blob" {
 		return nil, ErrNotFile
+	}
+	if size, _ := strconv.ParseInt(f[1], 10, 64); maxBytes > 0 && size > maxBytes {
+		return nil, ErrTooLarge
 	}
 	// blame mis-parses --end-of-options followed by "--"; the commit is
 	// validated instead (callers pass resolved ids).

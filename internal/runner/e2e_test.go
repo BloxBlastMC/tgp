@@ -193,7 +193,7 @@ func (e *ciEnv) getRun(n int64) *run {
 // waitRun polls until the run satisfies cond.
 func (e *ciEnv) waitRun(n int64, what string, cond func(*run) bool) *run {
 	e.t.Helper()
-	deadline := time.Now().Add(60 * time.Second)
+	deadline := time.Now().Add(2 * time.Minute) // generous: -race CI machines run packages in parallel
 	for {
 		r := e.getRun(n)
 		if cond(r) {

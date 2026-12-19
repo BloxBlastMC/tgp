@@ -32,6 +32,13 @@ The config directory is `$TGP_CONFIG_DIR`, or `~/.config/tgp` on Linux.
 **Scripts and agents** can skip the stored login: set `TGP_HOST` and
 `TGP_TOKEN` and every command uses them.
 
+`TGP_TOKEN` is only sent to the server in `TGP_HOST`. Without `TGP_HOST`,
+it's sent only to your default login's server (or your only login's). It
+is never sent to another server, whether that server comes from `--host`,
+`-R host/name`, a URL argument, a git remote or another stored login:
+those use their stored login, or none. To use `TGP_TOKEN` with another
+server, set `TGP_HOST` to it.
+
 ## git over HTTPS
 
 ```sh
@@ -102,7 +109,7 @@ written anywhere.
 | `tgp package list` / `versions NAME` / `delete NAME:TAG\|NAME@DIGEST [--yes]` | Container images, their versions and tags; delete a tag or a version (see [registry.md](registry.md)) |
 | `tgp admin registry view\|set KEY=VALUE...` | Registry quota and retention (admins) |
 | `tgp secret list\|set NAME [-b value\|stdin]\|delete NAME [--org]` | CI secrets (values are never shown) |
-| `tgp artifact list [--run N] [-n name]` / `download [RUN] [-n name] [-D dir]` / `delete ID` | CI artifacts: download unpacks the zips |
+| `tgp artifact list [--run N] [-n name]` / `download [RUN] [-n name] [-D dir] [--clobber]` / `delete ID` | CI artifacts: download unpacks the zips (see below) |
 | `tgp cache list [-k prefix] [--ref r] [-S size]` / `delete ID\|--key k\|--all` | CI caches and the repository's usage |
 | `tgp release list\|view [TAG]` | Releases (view defaults to the latest) |
 | `tgp release create TAG [FILE[#label]...] [-t title] [-n notes\|-F file] [--target branch] [-d] [-p]` | Create a release, tagging `--target` if the tag is new, and upload files |
@@ -117,6 +124,7 @@ written anywhere.
 | `tgp admin health [--refresh] [--repos n]` | Server health checks, disks, queues, storage per repository (admins). Exits 1 when a check fails |
 | `tgp admin user list\|view\|create\|edit\|reset-password\|reset-2fa\|access` | Users (admins) |
 | `tgp admin runner list\|view\|token\|edit\|delete` | CI runners (admins) |
+| `tgp admin runner edit ID [--name n] [--disable\|--enable] [--repos a,b\|--all-repos]` | Rename, disable or enable a runner, or restrict it to repositories' jobs. Restrict every host-job runner: a host job can read its token ([ci.md](ci.md#runners-for-host-jobs)) |
 | `tgp admin ci view\|set KEY=VALUE...` | CI limits and defaults (admins) |
 | `tgp admin audit [--actor u] [--action prefix] [-L n] [--before id]` | Audit log (admins) |
 | `tgp api [METHOD] PATH [-f k=v] [-F k=v] [--input file] [-H 'K: v'] [-i]` | Raw API request |
@@ -125,6 +133,21 @@ written anywhere.
 
 `PR` is a number (`12` or `#12`), a pull request URL, or a head branch name;
 left out, it's the pull request for the current git branch.
+
+`tgp pr checks --required` counts only the required checks (and required
+checks that haven't reported yet): the state, the exit status and `--watch`
+ignore the other checks.
+
+`tgp artifact download` unpacks into `-D` (default: the current directory).
+Artifacts are built by CI, which runs code from pull requests, so: existing
+files are left alone and the download fails unless `--clobber` is given
+(a symlink is replaced, never written through); entries inside a `.git`
+directory are refused; and unpacked files get mode 0644, so `chmod +x`
+binaries you mean to run.
+
+Transfers (release and artifact downloads, release uploads) have no overall
+time limit, but fail when the server doesn't start answering within a
+minute or no data moves for two minutes.
 
 Run `tgp <command> --help` for flags and examples. CI is described in
 [ci.md](ci.md). Releases are described in
@@ -230,7 +253,7 @@ tgp api /api/v1/openapi.json --jq '.paths | keys' # the API spec (public)
 | Variable | |
 | --- | --- |
 | `TGP_HOST` | Server to use |
-| `TGP_TOKEN` | Token to use instead of the stored login |
+| `TGP_TOKEN` | Token to use instead of the stored login, for `TGP_HOST` (or your default login) only |
 | `TGP_CONFIG_DIR` | Config directory |
 | `TGP_NO_KEYRING=1` | Never use the OS keyring |
 | `TGP_NO_INPUT=1` | Never prompt |

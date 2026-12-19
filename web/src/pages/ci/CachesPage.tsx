@@ -11,17 +11,6 @@ import { formatBytes, refLabel } from '../../lib/ci'
 import { useRepoName } from '../repos/RepoLayout'
 
 const PER_PAGE = 50
-const sorts = ['last_used', 'created', 'size'] as const
-
-export function validateCaches(s: Record<string, unknown>): CacheFilters {
-  const out: CacheFilters = {}
-  if (typeof s.key === 'string' && s.key.trim()) out.key = s.key
-  if (typeof s.sort === 'string' && (sorts as readonly string[]).includes(s.sort) && s.sort !== 'last_used') out.sort = s.sort as CacheFilters['sort']
-  const p = Number(s.page)
-  if (Number.isInteger(p) && p > 1) out.page = p
-  return out
-}
-
 export function CachesPage() {
   const repo = useRepoName()
   const r = useQuery(repoQuery(repo)).data!

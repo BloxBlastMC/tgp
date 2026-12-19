@@ -4,6 +4,7 @@ import { useState } from 'react'
 import { api, ApiRequestError, ensureCsrf, errorMessage, unwrap } from '../api/client'
 import { AuthCard } from '../components/AuthCard'
 import { Alert, Button, Field, Input } from '../components/ui'
+import { clearAccountData } from '../lib/session'
 
 export function LoginPage() {
   const qc = useQueryClient()
@@ -29,6 +30,9 @@ export function LoginPage() {
       )
     },
     onSuccess: (session) => {
+      // Start from a clean cache: anything left over belongs to whoever was
+      // signed in before on this tab, not to this account.
+      clearAccountData(qc)
       qc.setQueryData(['session'], session)
       if (session.must_change_password) {
         void navigate({ to: '/change-password' })

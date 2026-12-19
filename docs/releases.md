@@ -72,4 +72,6 @@ unless you add `--cleanup-tag`. Deletions are in the audit log.
 Release files, CI artifacts, caches and logs live in the configured blob
 storage: a local directory (`[storage.local]`) or an S3-compatible bucket
 (`[storage.s3]`, see `deploy/config.example.toml`). Deleting a repository
-deletes its files.
+deletes its files. Deleted files disappear from the server at once but stay
+in storage for a day, so a backup running meanwhile still has them (see
+[backup.md](backup.md)); the space is freed up to a day after a deletion.

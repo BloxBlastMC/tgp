@@ -39,16 +39,35 @@ Run it as the server's user (`sudo -u tgp`), on the server host, **while
 the server keeps running**:
 - The database is read from a consistent snapshot. On SQLite this is a
   copy made with `VACUUM INTO`, in the database's directory; on PostgreSQL
-  a repeatable-read transaction. The server doesn't stall while it runs.
+  a repeatable-read transaction, closed as soon as the tables are dumped so
+  it doesn't hold back vacuum while repositories and blobs are copied. The
+  server doesn't stall while it runs.
 - Repositories are copied refs first and objects last. A push that lands
   during the copy is either fully in the backup or not at all.
 - The archive is written to a temporary file and renamed when complete,
   so a failed backup never leaves a truncated archive behind.
 
-The only gap: something created after the database snapshot, such as a
-repository or an uploaded asset, may be missing from the backup. Something
-deleted during the backup may leave a database row without its file. For a
-backup that is exact to the second, stop the server first.
+Something created after the database snapshot, such as a repository or an
+uploaded asset, may be missing from the backup. Deleted files don't leave
+gaps: the server removes a stored file (a release asset, artifact, cache,
+CI log or registry blob) from storage only **a day after** deleting the
+database row that referenced it. A file the snapshot still refers to is
+therefore still in storage when the backup copies blob storage, even if a
+user deleted it or retention expired it in the meantime; only a backup
+that takes longer than a day can miss one. Pending deletions are recorded
+in the database (the `blob_deletions` table), so a restored server carries
+them out when they're due. As a consequence, the space a deletion frees
+shows up on disk or in the S3 bucket up to a day later. The parts of a
+container image upload that was cancelled, refused or abandoned are the
+exception: they're deleted at once, so they can't pile up past the
+registry quota. A backup taken while an image push is in progress may
+therefore restore that upload without some of its parts; the restored
+server discards it once it's idle, and the push has to be started again
+(which it would anyway, as the client's connection is long gone).
+
+The exception is a repository deleted while the backup runs: its git data
+may be missing from the archive. For a backup that is exact to the second,
+stop the server first.
 
 ### Scheduled backups
 
@@ -98,6 +117,9 @@ It refuses to overwrite anything.
    their old passwords and tokens.
 
 The restore:
+- checks the target is empty before touching it: a database with users or
+  repositories, or with migrations newer than the backup, is refused
+  without being migrated;
 - brings the database to the backup's schema, loads every table, checks
   references, then applies migrations newer than the backup. Restoring an
   older backup into a newer tgp therefore works; restoring a newer backup
@@ -105,7 +127,12 @@ The restore:
 - writes repositories into `[repos] root`, and blobs into the configured
   storage. That can be S3 even if the backup came from local storage.
 - writes the backup's master key to `master_key_file`. A different key
-  already there is kept as `master.key.replaced-<time>`.
+  already there is kept as `master.key.replaced-<time>`;
+- keeps the deletions that were pending when the backup was taken: the
+  restored server deletes those files once they're due, as the original
+  would have. It also numbers new rows after every id the original server
+  handed out, so a new repository or job never takes the id of a deleted
+  one whose files are still waiting to be deleted.
 
 If a restore fails partway, empty the database and repository directory
 and run it again.
@@ -138,7 +165,8 @@ storage to S3.
 A gzip-compressed tar archive:
 
 ```
-manifest.json            format, tgp version, source database, schema migrations, contents
+manifest.json            format, tgp version, source database, schema migrations, contents,
+                         the largest id each table has handed out
 db/NNN-<table>.jsonl     per table, in load order: a header line {"table","columns"},
                          then one JSON array per row; binary values are {"$b": base64},
                          timestamps {"$t": RFC 3339}

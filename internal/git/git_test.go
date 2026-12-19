@@ -2,6 +2,7 @@ package git
 
 import (
 	"context"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -196,9 +197,18 @@ func TestReadAPIs(t *testing.T) {
 		t.Fatalf("merge-base diff = %+v %v", pr, err)
 	}
 
-	blame, err := r.Blame(ctx, c2, "src/main.go")
+	blame, err := r.Blame(ctx, c2, "src/main.go", 1<<20)
 	if err != nil || len(blame) != 2 || blame[0].Commit != c1 || blame[1].Commit != c2 || blame[1].StartLine != 3 {
 		t.Fatalf("blame = %+v %v", blame, err)
+	}
+	if _, err := r.Blame(ctx, c2, "src/main.go", 4); !errors.Is(err, ErrTooLarge) {
+		t.Fatalf("blame over the size limit: %v, want ErrTooLarge", err)
+	}
+	if _, err := r.Blame(ctx, c2, "src", 1<<20); !errors.Is(err, ErrNotFile) {
+		t.Fatalf("blame of a directory: %v, want ErrNotFile", err)
+	}
+	if _, err := r.Blame(ctx, c2, "nope.txt", 1<<20); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("blame of a missing file: %v, want ErrNotFound", err)
 	}
 
 	if ok, _ := r.IsAncestor(ctx, c1, c3); !ok {
@@ -278,5 +288,31 @@ func TestValidation(t *testing.T) {
 	}
 	if p, ok := CleanPath("/src/x/"); !ok || p != "src/x" {
 		t.Errorf("clean = %q", p)
+	}
+}
+
+// A tag can't shadow a branch of the same name.
+func TestResolveCommitPrefersBranchOverTag(t *testing.T) {
+	f := newFixture(t)
+	f.write("a.txt", "one\n")
+	first := f.commit("first")
+	f.write("a.txt", "two\n")
+	second := f.commit("second")
+	f.sh(f.work, "tag", "main", first)
+	f.sh(f.work, "push", "--quiet", "origin", "refs/tags/main")
+	r := f.g.Open(f.bare)
+	ctx := context.Background()
+	got, err := r.ResolveCommit(ctx, "main")
+	if err != nil || got != second {
+		t.Fatalf("ResolveCommit(main) = %s, %v; want branch tip %s", got, err, second)
+	}
+	if got, _ := r.ResolveCommit(ctx, "refs/tags/main"); got != first {
+		t.Fatalf("explicit tag ref = %s, want %s", got, first)
+	}
+	if got, _ := r.ResolveCommit(ctx, first); got != first {
+		t.Fatalf("full sha = %s, want %s", got, first)
+	}
+	if got, _ := r.ResolveCommit(ctx, first[:10]); got != first {
+		t.Fatalf("short sha = %s, want %s", got, first)
 	}
 }

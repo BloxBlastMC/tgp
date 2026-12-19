@@ -271,6 +271,19 @@ export function appendLines(cur: LogLine[], more: LogLine[]): LogLine[] {
 
 type Job = Schemas['Job']
 
+/**
+ * Polls of a finished job's log that may return nothing new in a row before
+ * the viewer stops asking. The server never reports such a log complete once
+ * its lines have expired or been deleted, so polling would otherwise go on
+ * forever. A little slack covers the moment a job finishes.
+ */
+export const finishedLogMaxStalls = 3
+
+/** Whether to stop polling a job's log after `stalls` polls in a row returned no new lines. */
+export function stopLogPolling(running: boolean, stalls: number): boolean {
+  return !running && stalls >= finishedLogMaxStalls
+}
+
 export type JobGroup = { key: string; jobs: Job[] }
 
 /** Groups a run's jobs by workflow key (matrix jobs together), in order of first appearance. */
@@ -346,4 +359,21 @@ export function stepMatch(current: number, delta: number, count: number): number
 /** Plain-text log for download: one line per entry, optional timestamps. */
 export function logText(lines: LogLine[], timestamps = true): string {
   return lines.map((l) => (timestamps ? `${l.t} ${stripAnsi(l.text)}` : stripAnsi(l.text))).join('\n') + (lines.length ? '\n' : '')
+}
+
+// ---- runners ----
+
+export type RunnerRepoAccess = {
+  /** all: unrestricted; some: restricted to `repos`; none: restricted, but its repositories were deleted. */
+  kind: 'all' | 'some' | 'none'
+  repos: string[]
+  /** Runs host jobs for every repository: a host job can take the runner's token and receive other repositories' jobs. */
+  unrestrictedHost: boolean
+}
+
+/** Which repositories' jobs a runner runs. */
+export function runnerRepoAccess(r: Pick<Schemas['Runner'], 'all_repos' | 'repos' | 'host_mode'>): RunnerRepoAccess {
+  const host = r.host_mode === 'trusted' || r.host_mode === 'all'
+  if (r.all_repos) return { kind: 'all', repos: [], unrestrictedHost: host }
+  return { kind: r.repos.length ? 'some' : 'none', repos: r.repos, unrestrictedHost: false }
 }

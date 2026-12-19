@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"git.taile67276.ts.net/BloxBlast/tgp/internal/ci/runnerapi"
 )
@@ -40,7 +41,23 @@ func (m *masker) add(v string) {
 	}
 }
 
+// maxLen is the length of the longest secret.
+func (m *masker) maxLen() int {
+	if m == nil {
+		return 0
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if len(m.values) == 0 {
+		return 0
+	}
+	return len(m.values[0])
+}
+
 func (m *masker) mask(s string) string {
+	if m == nil {
+		return s
+	}
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	for _, v := range m.values {
@@ -254,8 +271,19 @@ func (w *lineWriter) Write(p []byte) (int, error) {
 		w.buf = w.buf[i+1:]
 	}
 	if len(w.buf) > 64<<10 { // a very long line without a newline
-		w.emit(string(w.buf))
-		w.buf = w.buf[:0]
+		// Mask before splitting, and hold back enough of the end for a
+		// secret that continues in the next write: masking each piece on
+		// its own would let a secret straddling the split through.
+		text := w.out.mask.mask(string(w.buf))
+		cut := len(text) - max(w.out.mask.maxLen()-1, 0)
+		for cut > 0 && cut < len(text) && !utf8.RuneStart(text[cut]) {
+			cut--
+		}
+		if cut <= 0 {
+			cut = len(text)
+		}
+		w.emit(text[:cut])
+		w.buf = append(w.buf[:0], text[cut:]...)
 	}
 	return len(p), nil
 }

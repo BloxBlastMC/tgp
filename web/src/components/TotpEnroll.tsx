@@ -1,5 +1,4 @@
 import { useMutation, useQueryClient } from '@tanstack/react-query'
-import QRCode from 'qrcode'
 import { useEffect, useState } from 'react'
 import { api, errorMessage, unwrap } from '../api/client'
 import { Check, Copy, Download } from 'lucide-react'
@@ -22,8 +21,22 @@ export function TotpEnroll({ onDone, onCancel }: { onDone: () => void; onCancel?
   const { mutate: startMutate } = start
   useEffect(() => startMutate(), [startMutate])
   useEffect(() => {
-    if (start.data) {
-      QRCode.toDataURL(start.data.otpauth_url, { margin: 1, width: 176, errorCorrectionLevel: 'M' }).then(setQr, () => setQr(''))
+    if (!start.data) return
+    const url = start.data.otpauth_url
+    let cancelled = false
+    // The QR encoder is only needed here, so load it on demand.
+    import('qrcode')
+      .then(({ default: QRCode }) => QRCode.toDataURL(url, { margin: 1, width: 176, errorCorrectionLevel: 'M' }))
+      .then(
+        (data) => {
+          if (!cancelled) setQr(data)
+        },
+        () => {
+          if (!cancelled) setQr('')
+        },
+      )
+    return () => {
+      cancelled = true
     }
   }, [start.data])
 
@@ -100,12 +113,13 @@ export function RecoveryCodes({ codes, onDone }: { codes: string[]; onDone: () =
   const [saved, setSaved] = useState(false)
   const [copied, copy] = useCopy()
   const download = () => {
-    const blob = new Blob([codes.join('\n') + '\n'], { type: 'text/plain' })
+    const url = URL.createObjectURL(new Blob([codes.join('\n') + '\n'], { type: 'text/plain' }))
     const a = document.createElement('a')
-    a.href = URL.createObjectURL(blob)
+    a.href = url
     a.download = 'tgp-recovery-codes.txt'
     a.click()
-    URL.revokeObjectURL(a.href)
+    // Revoking in the same tick can cancel the download (Safari).
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000)
     setSaved(true)
   }
   return (

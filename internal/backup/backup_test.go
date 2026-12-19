@@ -212,3 +212,66 @@ func TestBackupOptions(t *testing.T) {
 		t.Fatal("garbage accepted")
 	}
 }
+
+// A target that isn't empty is refused before migrations touch its
+// database (they could upgrade a database still in use).
+func TestRestoreChecksBeforeMigrating(t *testing.T) {
+	src := testserver.Start(t)
+	populate(t, src)
+	ctx := context.Background()
+	var buf bytes.Buffer
+	m, _, err := backup.Create(ctx, &buf, backup.Options{Config: src.Config, DB: src.DB, Log: quiet})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// An older database with data in it keeps its schema.
+	dir := t.TempDir()
+	cfg := testserver.Config(dir)
+	d, err := db.Open(ctx, cfg.Database)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+	older := m.Migrations[:len(m.Migrations)-1]
+	if err := db.MigrateTo(ctx, d, quiet, older); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.ExecContext(ctx, `INSERT INTO users (username, password_hash, role, created_at, updated_at)
+		VALUES ('old', '', 'admin', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)`); err != nil {
+		t.Fatal(err)
+	}
+	store, _ := storage.NewLocal(filepath.Join(dir, "storage"))
+	ro := backup.RestoreOptions{Config: cfg, DB: d, Store: store, Log: quiet}
+	if _, _, err := backup.Restore(ctx, bytes.NewReader(buf.Bytes()), ro); !errors.Is(err, backup.ErrNotEmpty) {
+		t.Fatalf("restore into a database in use: %v", err)
+	}
+	var applied []string
+	if err := d.NewRaw("SELECT name FROM bun_migrations ORDER BY name").Scan(ctx, &applied); err != nil {
+		t.Fatal(err)
+	}
+	if len(applied) != len(older) {
+		t.Fatalf("the refused restore migrated the database: %d migrations, had %d", len(applied), len(older))
+	}
+
+	// A repository directory with repositories is refused before the
+	// fresh database gets a schema.
+	dir = t.TempDir()
+	cfg = testserver.Config(dir)
+	if err := os.MkdirAll(filepath.Join(cfg.Repos.Root, "other.git"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	d2, err := db.Open(ctx, cfg.Database)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d2.Close()
+	ro = backup.RestoreOptions{Config: cfg, DB: d2, Store: store, Log: quiet}
+	if _, _, err := backup.Restore(ctx, bytes.NewReader(buf.Bytes()), ro); !errors.Is(err, backup.ErrNotEmpty) {
+		t.Fatalf("restore over existing repositories: %v", err)
+	}
+	var n int
+	if err := d2.NewRaw("SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'users'").Scan(ctx, &n); err != nil || n != 0 {
+		t.Fatalf("the refused restore created tables: %d %v", n, err)
+	}
+}

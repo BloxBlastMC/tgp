@@ -30,6 +30,8 @@ var (
 	ErrNotFound = errors.New("not found")
 	ErrNotDir   = errors.New("not a directory")
 	ErrNotFile  = errors.New("not a file")
+	// ErrTooLarge: the file is over the size limit for the operation.
+	ErrTooLarge = errors.New("file too large")
 )
 
 // Git runs git commands.
@@ -213,9 +215,19 @@ func (r *Repo) SetHead(ctx context.Context, branch string) error {
 }
 
 // ResolveCommit resolves a ref, branch, tag or sha to a full commit id.
+//
+// A short name resolves to the branch of that name first. Git on its own
+// prefers refs/tags/<name>, so anyone who could push a tag named "main"
+// would otherwise shadow the protected main branch wherever a branch name
+// is resolved (the default branch view, archives, labeler rules).
 func (r *Repo) ResolveCommit(ctx context.Context, rev string) (string, error) {
 	if !ValidRefName(rev) {
 		return "", ErrNotFound
+	}
+	if !strings.HasPrefix(rev, "refs/") && rev != "HEAD" && !isFullSHA(rev) {
+		if out, err := r.run(ctx, "rev-parse", "--verify", "--quiet", "--end-of-options", "refs/heads/"+rev+"^{commit}"); err == nil {
+			return strings.TrimSpace(string(out)), nil
+		}
 	}
 	out, err := r.run(ctx, "rev-parse", "--verify", "--quiet", "--end-of-options", rev+"^{commit}")
 	if err != nil {
@@ -254,4 +266,18 @@ func CleanPath(p string) (string, bool) {
 		}
 	}
 	return p, true
+}
+
+// isFullSHA reports whether s is a full-length hex object id (SHA-1 or
+// SHA-256), which needs no branch lookup.
+func isFullSHA(s string) bool {
+	if len(s) != 40 && len(s) != 64 {
+		return false
+	}
+	for _, c := range s {
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return false
+		}
+	}
+	return true
 }

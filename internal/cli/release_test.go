@@ -4,12 +4,15 @@ import (
 	"archive/zip"
 	"bytes"
 	"context"
+	"io"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"git.taile67276.ts.net/BloxBlast/tgp/internal/ci/runnerapi"
 	"git.taile67276.ts.net/BloxBlast/tgp/internal/runner"
@@ -148,4 +151,137 @@ func TestReleaseArtifactCacheCommands(t *testing.T) {
 		t.Fatalf("cache delete: %v", del)
 	}
 	e.jsonOK(nil, "artifact", "delete", strconv.FormatInt(int64(arts[0]["id"].(float64)), 10), "--yes")
+}
+
+func zipOf(t *testing.T, files map[string]string, mode os.FileMode) *zip.Reader {
+	t.Helper()
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
+	for name, body := range files {
+		h := &zip.FileHeader{Name: name, Method: zip.Store}
+		h.SetMode(mode)
+		w, err := zw.CreateHeader(h)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = w.Write([]byte(body))
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	zr, err := zip.NewReader(bytes.NewReader(buf.Bytes()), int64(buf.Len()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return zr
+}
+
+func TestUnzipRefusesOverwritesAndGitDirs(t *testing.T) {
+	dir := t.TempDir()
+	if _, err := unzip(zipOf(t, map[string]string{"bin/app": "app"}, 0o755), dir, false); err != nil {
+		t.Fatal(err)
+	}
+	fi, err := os.Stat(filepath.Join(dir, "bin/app"))
+	if err != nil || fi.Mode().Perm() != 0o644 {
+		t.Fatalf("unpacked file: %v %v (exec bits must be dropped)", fi, err)
+	}
+
+	// An existing file is left alone without --clobber.
+	_, err = unzip(zipOf(t, map[string]string{"new": "x", "bin/app": "evil"}, 0o644), dir, false)
+	if e := toError(err); e.Exit != ExitConflict {
+		t.Fatalf("existing file: %v", err)
+	}
+	if b, _ := os.ReadFile(filepath.Join(dir, "bin/app")); string(b) != "app" {
+		t.Fatalf("existing file overwritten: %q", b)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "new")); err == nil {
+		t.Fatal("files were written before the conflict was found")
+	}
+	if _, err := unzip(zipOf(t, map[string]string{"bin/app": "v2"}, 0o644), dir, true); err != nil {
+		t.Fatal(err)
+	}
+	if b, _ := os.ReadFile(filepath.Join(dir, "bin/app")); string(b) != "v2" {
+		t.Fatalf("clobber: %q", b)
+	}
+
+	// --clobber replaces a symlink instead of writing through it.
+	outside := filepath.Join(t.TempDir(), "target")
+	_ = os.WriteFile(outside, []byte("keep"), 0o644)
+	if err := os.Symlink(outside, filepath.Join(dir, "link")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := unzip(zipOf(t, map[string]string{"link": "x"}, 0o644), dir, false); toError(err).Exit != ExitConflict {
+		t.Fatalf("existing symlink: %v", err)
+	}
+	if _, err := unzip(zipOf(t, map[string]string{"link": "x"}, 0o644), dir, true); err != nil {
+		t.Fatal(err)
+	}
+	if b, _ := os.ReadFile(outside); string(b) != "keep" {
+		t.Fatalf("wrote through a symlink: %q", b)
+	}
+	if fi, err := os.Lstat(filepath.Join(dir, "link")); err != nil || !fi.Mode().IsRegular() {
+		t.Fatalf("symlink not replaced: %v %v", fi, err)
+	}
+
+	// Nothing goes into a .git directory, whatever the case.
+	for _, name := range []string{".git/config", "sub/.GIT/hooks/pre-commit", ".git./hooks/x", `x\.git\config`} {
+		if _, err := unzip(zipOf(t, map[string]string{name: "x"}, 0o644), dir, true); err == nil || !strings.Contains(err.Error(), ".git") {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(dir, ".git")); err == nil {
+		t.Fatal(".git was created")
+	}
+}
+
+func TestTransferStall(t *testing.T) {
+	old := transferStallTimeout
+	transferStallTimeout = 200 * time.Millisecond
+	defer func() { transferStallTimeout = old }()
+	release := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet {
+			_, _ = w.Write([]byte("partial"))
+			w.(http.Flusher).Flush()
+		}
+		<-release // never read the upload / finish the download
+	}))
+	defer srv.Close()
+	defer close(release)
+	hc := &http.Client{Transport: transferTransport}
+
+	// A download that stops sending fails instead of hanging.
+	resp, err := hc.Get(srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := time.Now()
+	b, err := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if err == nil || !strings.Contains(err.Error(), "stalled") || string(b) != "partial" {
+		t.Fatalf("stalled download: %q %v", b, err)
+	}
+	if d := time.Since(start); d > 10*time.Second {
+		t.Fatalf("took %s", d)
+	}
+
+	// So does an upload the server stops reading.
+	pr, pw := io.Pipe()
+	go func() {
+		chunk := make([]byte, 64<<10)
+		for {
+			if _, err := pw.Write(chunk); err != nil {
+				return
+			}
+		}
+	}()
+	defer pr.Close()
+	_, err = hc.Post(srv.URL, "application/octet-stream", pr)
+	if err == nil || !strings.Contains(err.Error(), "stalled") {
+		t.Fatalf("stalled upload: %v", err)
+	}
+
+	if transferTransport.(stallTransport).base.(*http.Transport).ResponseHeaderTimeout <= 0 {
+		t.Fatal("transfers need a response header timeout")
+	}
 }

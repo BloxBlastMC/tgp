@@ -79,6 +79,8 @@ func TestValidation(t *testing.T) {
 		"bad base url": {"TGP_BASE_URL": "git.example.com"},
 		"s3 no bucket": {"TGP_STORAGE_TYPE": "s3"},
 		"bad level":    {"TGP_LOG_LEVEL": "loud"},
+		"empty listen": {"TGP_LISTEN": ""},
+		"bad listen":   {"TGP_LISTEN": "3000"},
 	}
 	for name, env := range cases {
 		t.Run(name, func(t *testing.T) {

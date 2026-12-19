@@ -53,8 +53,10 @@ need `sh` and `tail` (every common base image has them).
 A runner reports its CPU and memory load every 10 seconds. One that stays
 silent past `runner_offline_after_seconds` (default 60) is offline, and its
 running jobs fail with "The runner stopped responding". Runners can be
-renamed, disabled (they finish their current jobs, then get no new ones) and
-removed under Admin → Runners.
+renamed, disabled (they finish their current jobs, then get no new ones),
+restricted to some repositories (they only get those repositories' jobs; see
+[Runners for host jobs](#runners-for-host-jobs)) and removed under
+Admin → Runners.
 
 Disabling is for draining a runner and doesn't revoke it: its token keeps
 working so running jobs can report back. If a runner host may be
@@ -80,6 +82,21 @@ Or at registration: `tgp-runner register … --allow-host-jobs trusted`.
 | `trusted` | trusted runs only: pushes to the default branch, manual dispatches and releases |
 | `all` | every run, pull requests included. Use a throwaway machine (a VM recreated after each job): a host job can do anything the runner's user can, including through Docker. |
 
+> **Security: restrict every host runner to repositories.** A host job runs
+> as the runner's own user, so it can read `runner.toml` and take the
+> runner's token. With that token anyone can ask the server for jobs as
+> the runner and receive every job it is eligible for, including the
+> secrets and job tokens of **other repositories'** jobs. `trusted` doesn't
+> prevent this: any writer of any repository can push to its default
+> branch. So restrict each host runner to the repositories whose writers
+> may see each other's secrets, under **Admin → Runners → Repositories…**
+> or with `tgp admin runner edit ID --repos a,b` (`--all-repos` lifts the
+> restriction). The server enforces the restriction whatever the runner
+> reports: a restricted runner only gets jobs, container and host alike,
+> of its repositories, so a stolen token yields nothing beyond what those
+> repositories' writers could already run. A runner restricted to
+> repositories that are all deleted runs nothing until an admin changes it.
+
 How a host runner keeps jobs apart:
 
 - **The `host` label.** A runner that allows host jobs reports the `host`
@@ -102,6 +119,13 @@ How a host runner keeps jobs apart:
   aren't enforced; the job timeout, step timeouts and the log size limit
   always are. Cancelling or timing out kills the step's process group and
   every process in the job's scopes.
+- **Background processes.** A process a step starts in the background
+  keeps running into the job's later steps (start a server, then test
+  it), but not past the job: when it ends the runner kills every process
+  the job started. On Linux it finds them by `TGP_JOB_MARKER`, which every
+  step's environment carries, so daemons that left the step's process
+  group are found too, and a restarted runner kills what jobs of its
+  earlier run left; on other systems it kills the steps' process groups.
 - **Cleanup.** After the job the runner deletes its directories and
   removes what it created in Docker: buildx builders it made, then
   containers, networks, volumes, tags and images that appeared while it ran,
@@ -136,9 +160,14 @@ no limit.
 | `log_retention_days` | 90 | Logs of jobs older than this are deleted. |
 | `artifact_max_mb` | 2048 | Largest artifact (zipped) a job may upload. A single cache can't be bigger either. |
 | `artifact_retention_days` | 90 | Artifacts are deleted this long after upload. Workflows may ask for less with `retention-days`. |
+| `artifact_quota_mb` | 20480 | Space unexpired artifacts may use per repository. An upload that would exceed it fails. 0 = no limit. |
 | `cache_quota_mb` | 10240 | Cache space per repository. Above it, the least recently used caches are evicted. 0 = no limit. |
 | `cache_retention_days` | 7 | Caches nobody restored for this long are deleted. |
 | `release_asset_max_mb` | 2048 | Largest file that can be attached to a release. |
+
+Deleted or expired logs, artifacts and caches stop counting against these
+limits at once; their files are removed from storage a day later, so a
+backup running meanwhile still has them (see [backup.md](backup.md)).
 
 Host jobs use the same CPU, memory, process and timeout settings, enforced
 with systemd scopes where available (see
@@ -156,7 +185,8 @@ repository can't starve the others.
 **Why is my job waiting?** Queued jobs show the reason in the UI and in
 `tgp run view`. Examples: "no runner has labels gpu", "this repository is
 running 4 jobs (limit 4)", "Waiting for a free runner (2 matching, all busy
-or overloaded)". A job nobody picks up within 24 hours is cancelled.
+or overloaded)", "the matching runners (1) are restricted to other
+repositories". A job nobody picks up within 24 hours is cancelled.
 
 ## Workflow syntax
 
@@ -357,7 +387,12 @@ A cache saves dependency directories between runs:
 - **Lookup.** The step restores the cache with exactly `key`. Failing that,
   it restores the newest cache whose key starts with a `restore-keys` prefix.
   The paths must match too: the same key with different paths is a different
-  cache.
+  cache. So must the kind of job: a cache saved by a container job never
+  restores into a host job, and the other way round.
+- **Paths.** Relative paths and `~` are stored relative to the workspace and
+  home, so they restore into the current job's directories (fresh for each
+  host job). Restoring only writes inside the step's `path` entries; anything
+  else in the archive is skipped with a warning.
 - **Saving.** If there was no exact hit, the cache is saved when the job
   succeeds, after its last step (in "Complete job"). A key, once saved, isn't
   overwritten: change the key (that's what `hashFiles` is for).
@@ -403,6 +438,8 @@ Steps also get `CI=true` and `TGP_*` / `GITHUB_*` variables (`SHA`, `REF`,
 `WORKSPACE`), plus `RUNNER_TEMP` and `RUNNER_OS`, and:
 
 - `TGP_TOKEN`: the [job token](#job-tokens) (also `${{ tgp.token }}`);
+- `TGP_HOST`: the server's URL, so `tgp` commands in the job use the job
+  token (the CLI sends `TGP_TOKEN` only to `TGP_HOST`);
 - `TGP_REGISTRY`: the container registry's host, e.g. `git.example.com`
   (`${{ tgp.registry }}`);
 - `TGP_IMAGE`: the repository's image path, e.g.
@@ -589,6 +626,7 @@ tgp workflow run deploy.yml -f env=staging --ref main
 tgp pr checks --watch                    # exit 0 passed, 1 failed, 8 pending
 tgp secret set DEPLOY_KEY < key.pem
 tgp admin runner list|view|token|edit|delete
+tgp admin runner edit 3 --repos game,engine   # only these repositories' jobs
 tgp admin ci view
 tgp admin ci set max_jobs_per_repo=2 max_concurrent_jobs=8
 tgp artifact list --run 34               # a run's artifacts

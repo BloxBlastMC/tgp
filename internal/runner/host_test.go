@@ -2,10 +2,12 @@ package runner
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -312,5 +314,138 @@ func TestConfigHostMode(t *testing.T) {
 	}
 	if _, err := LoadConfig(write("docker_jobs = false\n")); err == nil {
 		t.Fatal("a runner that runs nothing was accepted")
+	}
+}
+
+// A step's background processes keep running into later steps (a server
+// started for the tests), but not past the job: they're killed when it
+// ends, even ones that left the step's process group. Processes of other
+// jobs aren't touched.
+func TestHostJobEndKillsLeftoverProcesses(t *testing.T) {
+	h := &Host{WorkDir: t.TempDir(), Docker: "docker-not-installed"}
+	dir := t.TempDir()
+	alive := func(pid int) bool { return syscall.Kill(pid, 0) == nil }
+	start := func(env Env, name string) {
+		t.Helper()
+		pidFile := filepath.Join(dir, name)
+		// The second sleep leaves the step's process group, as a daemon
+		// would; only Linux can find those (by their environment).
+		script := `sleep 300 & echo $! > "` + pidFile + `.1"; sleep 300 & echo $! > "` + pidFile + `.2"`
+		if runtime.GOOS == "linux" {
+			script = `sleep 300 & echo $! > "` + pidFile + `.1"; perl -e 'setpgrp(0,0); exec "sleep", "300"' & echo $! > "` + pidFile + `.2"`
+		}
+		if code, err := env.Exec(context.Background(), ExecOptions{Cmd: []string{"sh", "-c", script}, Output: io.Discard}); err != nil || code != 0 {
+			t.Fatalf("exec: %d %v", code, err)
+		}
+	}
+	pids := func(name string) []int {
+		t.Helper()
+		var out []int
+		for _, n := range []string{".1", ".2"} {
+			var pid int
+			for range 50 { // the background job may write its pid a moment later
+				b, _ := os.ReadFile(filepath.Join(dir, name+n))
+				if pid, _ = strconv.Atoi(strings.TrimSpace(string(b))); pid > 0 {
+					break
+				}
+				time.Sleep(20 * time.Millisecond)
+			}
+			if pid <= 0 {
+				t.Fatalf("no pid in %s%s", name, n)
+			}
+			out = append(out, pid)
+		}
+		return out
+	}
+	job1, err := h.Prepare(context.Background(), &runnerapi.JobSpec{ID: 1, Host: true}, nil, io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	job2, err := h.Prepare(context.Background(), &runnerapi.JobSpec{ID: 2, Host: true}, nil, io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	start(job1, "job1")
+	start(job2, "job2")
+	p1, p2 := pids("job1"), pids("job2")
+	t.Cleanup(func() {
+		for _, pid := range append(p1, p2...) {
+			_ = syscall.Kill(pid, syscall.SIGKILL)
+		}
+	})
+	// The next step still sees them.
+	for _, pid := range p1 {
+		if !alive(pid) {
+			t.Fatalf("process %d died after its step", pid)
+		}
+	}
+	if err := job1.Close(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for _, pid := range p1 {
+		for alive(pid) && time.Now().Before(deadline) {
+			time.Sleep(50 * time.Millisecond)
+			reap(pid)
+		}
+		if alive(pid) {
+			t.Fatalf("job 1's process %d outlived the job", pid)
+		}
+	}
+	for _, pid := range p2 {
+		if !alive(pid) {
+			t.Fatalf("job 2's process %d was killed with job 1", pid)
+		}
+	}
+	// A restarted runner kills what its crashed run's jobs left (Linux).
+	if runtime.GOOS != "linux" {
+		return
+	}
+	if err := h.Cleanup(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	deadline = time.Now().Add(5 * time.Second)
+	for _, pid := range p2 {
+		for alive(pid) && time.Now().Before(deadline) {
+			time.Sleep(50 * time.Millisecond)
+			reap(pid)
+		}
+		if alive(pid) {
+			t.Fatalf("job 2's process %d survived the runner's start-up cleanup", pid)
+		}
+	}
+}
+
+// reap collects pid if it's a zombie child of the test process (killed
+// processes stay visible to kill(pid, 0) until reaped).
+func reap(pid int) {
+	var ws syscall.WaitStatus
+	_, _ = syscall.Wait4(pid, &ws, syscall.WNOHANG, nil)
+}
+
+func TestMarkedPIDsFromProc(t *testing.T) {
+	proc := t.TempDir()
+	add := func(pid, env string) {
+		if err := os.MkdirAll(filepath.Join(proc, pid), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if env != "" {
+			if err := os.WriteFile(filepath.Join(proc, pid, "environ"), []byte(env), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	add("10", "PATH=/bin\x00TGP_JOB_MARKER=ns-1-aaa\x00HOME=/h\x00")
+	add("11", "TGP_JOB_MARKER=ns-1-aaa") // first and last entry, no NUL
+	add("12", "TGP_JOB_MARKER=ns-2-bbb\x00")
+	add("13", "X=TGP_JOB_MARKER=ns-1-aaa\x00") // a value, not the variable
+	add("14", "")                              // unreadable (another user's)
+	add("self", "TGP_JOB_MARKER=ns-1-aaa\x00") // not a pid
+	got := fmt.Sprint(markedPIDsIn(proc, "ns-1-aaa"))
+	if got != "[10 11]" {
+		t.Fatalf("job 1: %s", got)
+	}
+	if got := fmt.Sprint(markedPIDsIn(proc, "ns-")); got != "[10 11 12]" {
+		t.Fatalf("all of the runner's jobs: %s", got)
 	}
 }

@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest'
 import {
   appendLines,
+  finishedLogMaxStalls,
+  stopLogPolling,
   checksHeadline,
   findMatches,
   logText,
@@ -15,6 +17,7 @@ import {
   linesByStep,
   parseAnsi,
   refLabel,
+  runnerRepoAccess,
   statusKind,
   stripAnsi,
   validateRunList,
@@ -167,5 +170,30 @@ describe('log search', () => {
     expect(logText(lines.slice(0, 1), false)).toBe('Compiling game\n')
     expect(logText(lines.slice(1, 2))).toBe('2026-11-13T00:00:00Z Error: boom\n')
     expect(logText([])).toBe('')
+  })
+})
+
+describe('stopLogPolling', () => {
+  it('keeps following a running job however long it is quiet', () => {
+    expect(stopLogPolling(true, 0)).toBe(false)
+    expect(stopLogPolling(true, 100)).toBe(false)
+  })
+  it('gives up on a finished job whose log stops growing', () => {
+    expect(stopLogPolling(false, 0)).toBe(false)
+    expect(stopLogPolling(false, finishedLogMaxStalls - 1)).toBe(false)
+    expect(stopLogPolling(false, finishedLogMaxStalls)).toBe(true)
+  })
+})
+
+describe('runnerRepoAccess', () => {
+  it('describes unrestricted, restricted and emptied runners', () => {
+    expect(runnerRepoAccess({ all_repos: true, repos: [], host_mode: 'off' })).toEqual({ kind: 'all', repos: [], unrestrictedHost: false })
+    expect(runnerRepoAccess({ all_repos: true, repos: [] })).toEqual({ kind: 'all', repos: [], unrestrictedHost: false })
+    expect(runnerRepoAccess({ all_repos: false, repos: ['game'], host_mode: 'trusted' })).toEqual({ kind: 'some', repos: ['game'], unrestrictedHost: false })
+    expect(runnerRepoAccess({ all_repos: false, repos: [], host_mode: 'all' })).toEqual({ kind: 'none', repos: [], unrestrictedHost: false })
+  })
+  it('flags host runners that run every repository', () => {
+    expect(runnerRepoAccess({ all_repos: true, repos: [], host_mode: 'trusted' }).unrestrictedHost).toBe(true)
+    expect(runnerRepoAccess({ all_repos: true, repos: [], host_mode: 'all' }).unrestrictedHost).toBe(true)
   })
 })

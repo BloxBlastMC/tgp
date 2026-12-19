@@ -1678,8 +1678,8 @@ export interface paths {
         options?: never;
         head?: never;
         /**
-         * Disable, enable or rename a runner (admin)
-         * @description A disabled runner finishes the jobs it has but gets no new ones.
+         * Disable, enable, rename or restrict a runner (admin)
+         * @description A disabled runner finishes the jobs it has but gets no new ones. A runner restricted to some repositories gets only their jobs; jobs it is running keep running.
          */
         patch: operations["updateRunner"];
         trace?: never;
@@ -3426,6 +3426,10 @@ export interface components {
             id: number;
             name: string;
             labels: string[];
+            /** @description The runner runs jobs of all repositories (it isn't restricted). */
+            all_repos: boolean;
+            /** @description The repositories a restricted runner runs jobs of; empty when all_repos is true. A restricted runner whose repositories were all deleted has none and runs no jobs. */
+            repos: string[];
             /** @enum {string} */
             status: "online" | "offline" | "disabled";
             version: string;
@@ -3652,6 +3656,8 @@ export interface components {
             artifact_max_mb: number;
             /** @description Artifacts are deleted this long after upload; workflows may ask for less with retention-days. */
             artifact_retention_days: number;
+            /** @description Artifact space per repository (unexpired artifacts); uploads that would exceed it fail. 0 = no limit. */
+            artifact_quota_mb: number;
             /** @description CI cache space per repository; the least recently used caches are evicted above it. 0 = no limit. */
             cache_quota_mb: number;
             /** @description Caches not used for this long are deleted. */
@@ -3679,6 +3685,7 @@ export interface components {
             cancel_superseded?: boolean;
             artifact_max_mb?: number;
             artifact_retention_days?: number;
+            artifact_quota_mb?: number;
             cache_quota_mb?: number;
             cache_retention_days?: number;
             release_asset_max_mb?: number;
@@ -6785,6 +6792,10 @@ export interface operations {
                 "application/json": {
                     disabled?: boolean;
                     name?: string;
+                    /** @description true lifts the repository restriction, so the runner runs jobs of all repositories (repos must then be omitted or empty). */
+                    all_repos?: boolean;
+                    /** @description Restrict the runner to these repositories (names; at least one). Omit both repos and all_repos to keep the current setting. */
+                    repos?: string[];
                 };
             };
         };

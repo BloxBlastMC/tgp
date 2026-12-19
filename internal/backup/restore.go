@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"database/sql"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -149,8 +150,9 @@ func Restore(ctx context.Context, r io.Reader, o RestoreOptions) (*Manifest, *St
 	return m, stats, nil
 }
 
-// prepareTarget brings the target database to the backup's schema and
-// checks nothing would be overwritten.
+// prepareTarget checks nothing would be overwritten and brings the target
+// database to the backup's schema. The checks come first so a database in
+// use is refused before any migration touches it.
 func prepareTarget(ctx context.Context, o RestoreOptions, m *Manifest) error {
 	var applied []string
 	err := o.DB.NewRaw("SELECT name FROM bun_migrations").Scan(ctx, &applied)
@@ -161,10 +163,14 @@ func prepareTarget(ctx context.Context, o RestoreOptions, m *Manifest) error {
 			}
 		}
 	}
-	if err := db.MigrateTo(ctx, o.DB, o.Log, m.Migrations); err != nil {
+	existing, err := listTables(ctx, o.DB.DB, o.DB.Driver)
+	if err != nil {
 		return err
 	}
 	for _, t := range []string{"users", "repos"} {
+		if !slices.Contains(existing, t) {
+			continue
+		}
 		var n int
 		if err := o.DB.NewRaw("SELECT COUNT(*) FROM "+quoteIdent(t)).Scan(ctx, &n); err != nil {
 			return err
@@ -182,7 +188,7 @@ func prepareTarget(ctx context.Context, o RestoreOptions, m *Manifest) error {
 			return fmt.Errorf("%w: %s already holds repositories (%s)", ErrNotEmpty, o.Config.Repos.Root, e.Name())
 		}
 	}
-	return nil
+	return db.MigrateTo(ctx, o.DB, o.Log, m.Migrations)
 }
 
 // loader loads tables inside one transaction. On SQLite, foreign key
@@ -193,10 +199,12 @@ type loader struct {
 	conn   *bun.Conn
 	tx     bun.Tx
 	tables []string
+	// seqs are the backup's id high-water marks (Manifest.Sequences).
+	seqs map[string]int64
 }
 
 func newLoader(ctx context.Context, o RestoreOptions, m *Manifest) (*loader, error) {
-	ld := &loader{o: o}
+	ld := &loader{o: o, seqs: m.Sequences}
 	var err error
 	if ld.tables, err = listTables(ctx, o.DB.DB, o.DB.Driver); err != nil {
 		return nil, err
@@ -311,7 +319,8 @@ func (ld *loader) loadTable(ctx context.Context, r io.Reader) (int64, error) {
 }
 
 // finish commits the load, checks references (SQLite) and moves id
-// sequences past the restored rows (PostgreSQL).
+// sequences past the restored rows and the backup's high-water marks, so
+// ids the backed-up installation handed out are never handed out again.
 func (ld *loader) finish(ctx context.Context) error {
 	if ld.o.DB.IsPostgres() {
 		for _, t := range ld.tables {
@@ -323,8 +332,17 @@ func (ld *loader) finish(ctx context.Context) error {
 			if _, ok := kinds["id"]; !ok {
 				continue
 			}
-			q := fmt.Sprintf(`SELECT setval(pg_get_serial_sequence(?, 'id'), COALESCE((SELECT MAX(id) FROM %s), 0) + 1, false)`, quoteIdent(t))
-			if _, err := ld.tx.NewRaw(q, quoteIdent(t)).Exec(ctx); err != nil {
+			// Only ids backed by a sequence (not text ids like sessions').
+			var seq sql.NullString
+			if err := ld.tx.NewRaw("SELECT pg_get_serial_sequence(?, 'id')", quoteIdent(t)).Scan(ctx, &seq); err != nil {
+				ld.abort()
+				return fmt.Errorf("find id sequence of %s: %w", t, err)
+			}
+			if !seq.Valid {
+				continue
+			}
+			q := fmt.Sprintf(`SELECT setval(pg_get_serial_sequence(?, 'id'), GREATEST(COALESCE((SELECT MAX(id) FROM %s), 0), ?) + 1, false)`, quoteIdent(t))
+			if _, err := ld.tx.NewRaw(q, quoteIdent(t), ld.seqs[t]).Exec(ctx); err != nil {
 				ld.abort()
 				return fmt.Errorf("reset id sequence of %s: %w", t, err)
 			}
@@ -342,6 +360,10 @@ func (ld *loader) finish(ctx context.Context) error {
 	if len(bad) > 0 {
 		ld.abort()
 		return fmt.Errorf("the backup has %d rows with broken references (first: %s → %s)", len(bad), bad[0].Table, bad[0].Parent)
+	}
+	if err := ld.restoreSQLiteSequences(ctx); err != nil {
+		ld.abort()
+		return err
 	}
 	if err := ld.tx.Commit(); err != nil {
 		ld.closeConn()
@@ -530,4 +552,36 @@ func restoreRepoEntry(r io.Reader, h *tar.Header, root string) (string, int64, e
 		return repo, n, err
 	}
 	return repo, 0, nil
+}
+
+// restoreSQLiteSequences raises sqlite_sequence (AUTOINCREMENT's record of
+// the largest id handed out) to the backup's high-water marks.
+func (ld *loader) restoreSQLiteSequences(ctx context.Context) error {
+	if len(ld.seqs) == 0 {
+		return nil
+	}
+	var n int
+	if err := ld.tx.NewRaw(`SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'sqlite_sequence'`).Scan(ctx, &n); err != nil {
+		return fmt.Errorf("read id sequences: %w", err)
+	}
+	if n == 0 {
+		return nil
+	}
+	for _, t := range ld.tables {
+		v := ld.seqs[t]
+		if v <= 0 {
+			continue
+		}
+		res, err := ld.tx.NewRaw(`UPDATE sqlite_sequence SET seq = MAX(seq, ?) WHERE name = ?`, v, t).Exec(ctx)
+		if err != nil {
+			return fmt.Errorf("restore id sequence of %s: %w", t, err)
+		}
+		if n, _ := res.RowsAffected(); n > 0 {
+			continue
+		}
+		if _, err := ld.tx.NewRaw(`INSERT INTO sqlite_sequence (name, seq) VALUES (?, ?)`, t, v).Exec(ctx); err != nil {
+			return fmt.Errorf("restore id sequence of %s: %w", t, err)
+		}
+	}
+	return nil
 }

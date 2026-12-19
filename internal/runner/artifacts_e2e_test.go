@@ -13,8 +13,9 @@ import (
 	"testing"
 )
 
-// The host executor gives every job a fresh workspace path, so the cache
-// lives at a fixed absolute path (in Docker, paths are stable).
+// The cache holds an absolute path and one in the workspace; the host
+// executor gives every job a fresh workspace, so the second checks that
+// caches restore relative to it.
 const artifactsWorkflow = `name: Build
 on: [push]
 jobs:
@@ -45,13 +46,15 @@ jobs:
         with:
           key: deps-${{ hashFiles('**/go.sum') }}
           restore-keys: deps-
-          path: %[1]s
+          path: |
+            %[1]s
+            ws-deps
       - name: Fill the cache on a miss
         if: steps.c.outputs.cache-hit != 'true'
-        run: mkdir -p %[1]s && echo cached > %[1]s/data.txt
+        run: mkdir -p %[1]s ws-deps && echo cached > %[1]s/data.txt && echo ws > ws-deps/d.txt
       - name: Check a hit
         if: steps.c.outputs.cache-hit == 'true'
-        run: test "$(cat %[1]s/data.txt)" = cached && echo "restored ok"
+        run: test "$(cat %[1]s/data.txt)" = cached && test "$(cat ws-deps/d.txt)" = ws && echo "restored ok"
   test:
     needs: build
     steps:

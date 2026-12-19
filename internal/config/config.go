@@ -5,6 +5,7 @@ package config
 import (
 	"errors"
 	"fmt"
+	"net"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -220,6 +221,26 @@ func (c *Config) Validate() error {
 		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
 			errs = append(errs, fmt.Errorf("server.base_url must be an absolute http(s) URL, got %q", c.Server.BaseURL))
 		}
+	}
+	if c.Server.Listen == "" {
+		errs = append(errs, errors.New("server.listen is required, e.g. \":3000\""))
+	} else if _, _, err := net.SplitHostPort(c.Server.Listen); err != nil {
+		errs = append(errs, fmt.Errorf("server.listen must be host:port or :port, got %q", c.Server.Listen))
+	}
+	if c.Server.ShutdownTimeout.Duration < 0 {
+		errs = append(errs, errors.New("server.shutdown_timeout must not be negative"))
+	}
+	if c.Database.MaxOpenConns < 0 {
+		errs = append(errs, errors.New("database.max_open_conns must not be negative"))
+	}
+	if c.Repos.MaxConcurrentGit < 0 {
+		errs = append(errs, errors.New("repos.max_concurrent_git must not be negative"))
+	}
+	if c.Repos.MaxPushBytes <= 0 {
+		errs = append(errs, errors.New("repos.max_push_bytes must be positive"))
+	}
+	if c.Webhooks.Timeout.Duration < 0 || c.Webhooks.Workers < 0 {
+		errs = append(errs, errors.New("webhooks.timeout and webhooks.workers must not be negative"))
 	}
 	switch c.Log.Level {
 	case "debug", "info", "warn", "error":

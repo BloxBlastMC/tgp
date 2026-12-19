@@ -398,24 +398,31 @@ func (a *api) DeleteRelease(ctx context.Context, req apigen.DeleteReleaseRequest
 		return nil, err
 	}
 	rel, repo := rc.rel, rc.repo
+	if repo.Archived {
+		return nil, apierr.Forbidden("%s is archived", repo.Name)
+	}
 	gone, gerr := s.toAPIRelease(ctx, repo, rel)
+	// The assets' rows go with the release (ON DELETE CASCADE); their
+	// blobs are deleted after the grace period (see deleteBlobsLater).
 	var assets []*model.ReleaseAsset
-	if err := s.db.NewSelect().Model(&assets).Where("release_id = ?", rel.ID).Scan(ctx); err != nil {
-		return nil, err
-	}
-	for _, as := range assets {
-		if err := s.store.Delete(ctx, as.BlobKey); err != nil {
-			return nil, err
+	err = s.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+		if err := tx.NewSelect().Model(&assets).Where("release_id = ?", rel.ID).Scan(ctx); err != nil {
+			return err
 		}
-	}
-	if _, err := s.db.NewDelete().Model(rel).WherePK().Exec(ctx); err != nil {
+		if _, err := tx.NewDelete().Model(rel).WherePK().Exec(ctx); err != nil {
+			return err
+		}
+		keys := make([]string, len(assets))
+		for i, as := range assets {
+			keys[i] = as.BlobKey
+		}
+		return s.deleteBlobsLater(ctx, tx, keys...)
+	})
+	if err != nil {
 		return nil, err
 	}
 	tagDeleted := false
 	if deref(req.Params.DeleteTag) {
-		if repo.Archived {
-			return nil, apierr.Forbidden("%s is archived; the release was deleted but the tag was kept", repo.Name)
-		}
 		g := s.repos.Open(repo)
 		if sha, err := g.RefCommit(ctx, tagPrefix+rel.Tag); err == nil && sha != "" {
 			if err := g.DeleteRef(ctx, tagPrefix+rel.Tag, ""); err != nil {
@@ -490,24 +497,26 @@ func (a *api) UploadReleaseAsset(ctx context.Context, req apigen.UploadReleaseAs
 		ContentType: ct, Size: size, SHA256: sum, BlobKey: key, UploaderID: &user.ID, CreatedAt: s.now()}
 	err = s.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
 		if old != nil {
-			if _, err := tx.NewDelete().Model(old).WherePK().Exec(ctx); err != nil {
+			res, err := tx.NewDelete().Model(old).WherePK().Exec(ctx)
+			if err != nil {
 				return err
+			}
+			if n, _ := res.RowsAffected(); n > 0 {
+				if err := s.deleteBlobsLater(ctx, tx, old.BlobKey); err != nil {
+					return err
+				}
 			}
 		}
 		_, err := tx.NewInsert().Model(asset).Exec(ctx)
 		return err
 	})
 	if err != nil {
+		// Nothing references the new blob: delete it at once.
 		_ = s.store.Delete(context.WithoutCancel(ctx), key)
 		if ok, _ := s.db.NewSelect().Model((*model.ReleaseAsset)(nil)).Where("release_id = ? AND name = ?", rc.rel.ID, name).Exists(ctx); ok {
 			return nil, apierr.Conflict("%s already has a file named %s", rc.rel.Tag, name)
 		}
 		return nil, err
-	}
-	if old != nil {
-		if err := s.store.Delete(ctx, old.BlobKey); err != nil {
-			s.log.Warn("delete replaced asset blob", "key", old.BlobKey, "err", err)
-		}
 	}
 	return apigen.UploadReleaseAsset201JSONResponse{
 		Id: asset.ID, Name: asset.Name, Label: asset.Label, ContentType: asset.ContentType, SizeBytes: asset.Size,
@@ -555,14 +564,24 @@ func (a *api) DeleteReleaseAsset(ctx context.Context, req apigen.DeleteReleaseAs
 	if err != nil {
 		return nil, err
 	}
+	if rc.repo.Archived {
+		return nil, apierr.Forbidden("%s is archived", rc.repo.Name)
+	}
 	as, err := s.loadAsset(ctx, rc, req.AssetId)
 	if err != nil {
 		return nil, err
 	}
-	if err := s.store.Delete(ctx, as.BlobKey); err != nil {
-		return nil, err
-	}
-	if _, err := s.db.NewDelete().Model(as).WherePK().Exec(ctx); err != nil {
+	err = s.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+		res, err := tx.NewDelete().Model(as).WherePK().Exec(ctx)
+		if err != nil {
+			return err
+		}
+		if n, _ := res.RowsAffected(); n == 0 {
+			return nil // deleted concurrently, which queued the blob
+		}
+		return s.deleteBlobsLater(ctx, tx, as.BlobKey)
+	})
+	if err != nil {
 		return nil, err
 	}
 	return apigen.DeleteReleaseAsset204Response{}, nil

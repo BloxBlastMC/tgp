@@ -42,7 +42,8 @@ func (h *hashingReader) Read(p []byte) (int, error) {
 
 // putBlob stores an upload of declared size (-1 if unknown) of at most max
 // bytes. what names the upload in errors. On failure nothing is left in
-// storage.
+// storage: the key is new and nothing refers to it, so it is deleted at
+// once rather than queued (see deleteBlobsLater).
 func (s *Server) putBlob(ctx context.Context, key string, r io.Reader, declared, max int64, what string) (int64, string, error) {
 	tooLarge := apierr.New(http.StatusRequestEntityTooLarge, apierr.CodePayloadTooLarge, "%s is larger than the %d MiB limit", what, max>>20)
 	if declared > max {

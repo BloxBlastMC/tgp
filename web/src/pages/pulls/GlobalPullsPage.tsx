@@ -2,19 +2,11 @@ import { useQuery } from '@tanstack/react-query'
 import { useNavigate, useSearch } from '@tanstack/react-router'
 import { GitPullRequest, Inbox, SearchX } from 'lucide-react'
 import { useMemo, useState } from 'react'
-import { myPullsQuery, type MyPullsFilter, type PullState } from '../../api/queries'
+import { myPullsQuery, type MyPullsFilter } from '../../api/queries'
 import { EmptyState, Page } from '../../components/Page'
 import { ErrorState, FilterBar, SearchInput, SegmentedControl, SkeletonRows } from '../../components/ui'
 import { PullRows, pullStates } from './PullList'
-
-export type GlobalPullsSearch = { filter?: MyPullsFilter; state?: PullState }
-
-export function validateGlobalPulls(s: Record<string, unknown>): GlobalPullsSearch {
-  const out: GlobalPullsSearch = {}
-  if (s.filter === 'authored' || s.filter === 'all') out.filter = s.filter
-  if (typeof s.state === 'string' && ['closed', 'merged', 'all'].includes(s.state)) out.state = s.state as PullState
-  return out
-}
+import type { GlobalPullsSearch } from './search'
 
 const filters: { value: MyPullsFilter; label: string }[] = [
   { value: 'review_requested', label: 'Review requested' },

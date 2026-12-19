@@ -15,11 +15,6 @@ export function canWriteRepo(perm?: string): boolean {
   return canWrite(perm)
 }
 
-export function validateReleases(s: Record<string, unknown>): { page?: number } {
-  const p = Number(s.page)
-  return Number.isInteger(p) && p > 1 ? { page: p } : {}
-}
-
 const badgeTone = { Draft: 'warning', 'Pre-release': 'accent', Latest: 'success' } as const
 
 export function ReleasesPage() {

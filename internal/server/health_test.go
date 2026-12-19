@@ -19,7 +19,7 @@ func TestServerHealth(t *testing.T) {
 
 	var h apigen.ServerHealth
 	p.admin.mustDo("GET", "/admin/health", nil, 200).decode(t, &h)
-	if h.Database.Driver != "sqlite" || !h.Database.Ok || h.Database.PendingMigrations != 0 || h.Database.SchemaVersion == "" || h.Database.SizeBytes == nil || *h.Database.SizeBytes <= 0 {
+	if string(h.Database.Driver) != p.db.Driver || !h.Database.Ok || h.Database.PendingMigrations != 0 || h.Database.SchemaVersion == "" || h.Database.SizeBytes == nil || *h.Database.SizeBytes <= 0 {
 		t.Fatalf("database: %+v", h.Database)
 	}
 	if !h.Storage.Ok || h.Storage.Type != "local" {

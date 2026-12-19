@@ -64,6 +64,16 @@ type regState struct {
 	v   registrySettings
 	at  time.Time
 	set bool
+	// testHook, if set (tests only, before serving), is called at points
+	// where races are tested: "blob-stored" after an upload stored a blob
+	// copy (key) and before recording it, "gc-blob-unrecorded" after the
+	// garbage collector deleted a blob's row and before deleting its key,
+	// "manifest-put" before a manifest push (digest) opens its transaction,
+	// "gc-manifests-selected" after the garbage collector selected untagged
+	// manifests and before opening the transaction that deletes them.
+	testHook func(event, digest, key string)
+	// heartbeat overrides uploadHeartbeat (tests).
+	heartbeat time.Duration
 }
 
 func (s *Server) registrySettings(ctx context.Context) (registrySettings, error) {
@@ -140,7 +150,8 @@ func (s *Server) registryGC(ctx context.Context) error {
 		return err
 	}
 	now := s.now()
-	// 1. Uploads nobody finished within a day.
+	// 1. Uploads no request has worked on for a day (see regHeartbeat;
+	// starting an upload discards the repository's idle ones sooner).
 	var stale []struct {
 		model.RegistryUpload
 		RepoID int64 `bun:"repo_id"`
@@ -186,52 +197,106 @@ func (s *Server) registryGC(ctx context.Context) error {
 	}
 	// 3. Untagged manifests past retention that no index in their image
 	// lists. Deleting an index can orphan its children, hence the loop.
+	// Their blob links get a fresh grace period (see regTouchLinks).
+	// The candidates are re-checked in the deleting transaction, after
+	// locking them, so a tag or an index pushed meanwhile keeps them (see
+	// regLockManifestsQuery).
 	cutoff := now.Add(-time.Duration(rs.UntaggedRetentionDays) * 24 * time.Hour)
+	const untagged = `rm.created_at < ? AND NOT EXISTS (SELECT 1 FROM registry_tags t WHERE t.manifest_id = rm.id)
+		AND NOT ` + regListedByIndex
+	pg := s.db.IsPostgres()
 	for i := 0; i < 5; i++ {
-		res, err := s.db.NewDelete().Model((*model.RegistryManifest)(nil)).
-			Where("created_at < ?", cutoff).
-			Where("NOT EXISTS (SELECT 1 FROM registry_tags t WHERE t.manifest_id = rm.id)").
-			Where(`NOT EXISTS (SELECT 1 FROM registry_manifest_refs r JOIN registry_manifests p ON p.id = r.manifest_id
-				WHERE p.image_id = rm.image_id AND r.digest = rm.digest AND r.kind = 'manifest')`).Exec(ctx)
+		var ids []int64
+		if err := s.db.NewSelect().Model((*model.RegistryManifest)(nil)).Column("rm.id").Where(untagged, cutoff).
+			Limit(1000).Scan(ctx, &ids); err != nil {
+			return fmt.Errorf("untagged manifests: %w", err)
+		}
+		if len(ids) == 0 {
+			break
+		}
+		s.regHook("gc-manifests-selected", "", "")
+		err := s.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+			if err := regTouchLinks(ctx, tx, pg, now, ids); err != nil {
+				return err
+			}
+			if pg {
+				var locked []int64
+				if err := regLockManifestsQuery(tx, ids).Scan(ctx, &locked); err != nil {
+					return err
+				}
+			}
+			_, err := tx.NewDelete().Model((*model.RegistryManifest)(nil)).Where("rm.id IN (?)", bun.List(ids)).
+				Where(untagged, cutoff).Exec(ctx)
+			return err
+		})
 		if err != nil {
 			return fmt.Errorf("untagged manifests: %w", err)
 		}
-		if n, _ := res.RowsAffected(); n == 0 {
-			break
-		}
 	}
 	// 4. Blob links no manifest of the image uses (abandoned pushes,
-	// deleted manifests), after a day.
-	if _, err := s.db.NewDelete().Model((*model.RegistryImageBlob)(nil)).
-		Where("created_at < ?", now.Add(-24*time.Hour)).
-		Where(`NOT EXISTS (SELECT 1 FROM registry_manifest_refs r JOIN registry_manifests m ON m.id = r.manifest_id
-			WHERE m.image_id = rib.image_id AND r.digest = rib.digest)`).Exec(ctx); err != nil {
+	// deleted manifests), a day after they were last pushed, used by a
+	// manifest push or freed by a manifest delete.
+	//
+	// On PostgreSQL the candidates are locked first, in the (image, digest)
+	// order manifest pushes lock links in (regTouchLinks), so the two can't
+	// deadlock; the delete then re-checks with a fresh snapshot. A link a
+	// push used meanwhile has a new created_at and is kept.
+	err = s.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+		cutoff := now.Add(-24 * time.Hour)
+		if s.db.IsPostgres() {
+			var ids []int64
+			if err := regLockUnusedLinksQuery(tx, cutoff).Scan(ctx, &ids); err != nil {
+				return err
+			}
+			if len(ids) == 0 {
+				return nil
+			}
+		}
+		_, err := tx.NewDelete().Model((*model.RegistryImageBlob)(nil)).ApplyQueryBuilder(regUnusedLinks(cutoff)).Exec(ctx)
+		return err
+	})
+	if err != nil {
 		return fmt.Errorf("blob links: %w", err)
 	}
 	// 5. Blobs nothing links or references, after an hour.
-	var orphans []string
-	if err := s.db.NewSelect().Model((*model.RegistryBlob)(nil)).Column("digest").
+	var orphans []model.RegistryBlob
+	if err := s.db.NewSelect().Model(&orphans).Column("digest", "gen").
 		Where("created_at < ?", now.Add(-time.Hour)).
 		Where("NOT EXISTS (SELECT 1 FROM registry_image_blobs ib WHERE ib.digest = rb.digest)").
 		Where("NOT EXISTS (SELECT 1 FROM registry_manifest_refs r WHERE r.digest = rb.digest)").
-		Limit(1000).Scan(ctx, &orphans); err != nil {
+		Limit(1000).Scan(ctx); err != nil {
 		return fmt.Errorf("orphan blobs: %w", err)
 	}
-	for _, d := range orphans {
-		// The row goes first, conditionally: an upload of the same blob
-		// links it before checking for the row, so either it sees no row
-		// and stores the blob again, or this delete matches nothing.
-		res, err := s.db.NewDelete().Model((*model.RegistryBlob)(nil)).Where("digest = ?", d).
-			Where("NOT EXISTS (SELECT 1 FROM registry_image_blobs ib WHERE ib.digest = rb.digest)").
-			Where("NOT EXISTS (SELECT 1 FROM registry_manifest_refs r WHERE r.digest = rb.digest)").Exec(ctx)
+	for _, b := range orphans {
+		// The row goes in one conditional statement that re-checks
+		// nothing links or references the blob, and the stored copy is
+		// queued for deletion in the same transaction (deleted after the
+		// grace period; see deleteBlobsLater). An upload of the same blob
+		// links it and then checks the row is still there, storing it
+		// again if not; a manifest push requires the row. A blob stored
+		// again gets a new generation, so its key is never the one queued
+		// here (blobs from before generations have the digest's key, which
+		// is never written again either).
+		key := blobStorageKey(b.Digest, b.Gen)
+		removed := false
+		err := s.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+			res, err := tx.NewDelete().Model((*model.RegistryBlob)(nil)).Where("digest = ? AND gen = ?", b.Digest, b.Gen).
+				Where("NOT EXISTS (SELECT 1 FROM registry_image_blobs ib WHERE ib.digest = rb.digest)").
+				Where("NOT EXISTS (SELECT 1 FROM registry_manifest_refs r WHERE r.digest = rb.digest)").Exec(ctx)
+			if err != nil {
+				return err
+			}
+			if n, _ := res.RowsAffected(); n == 0 {
+				return nil
+			}
+			removed = true
+			return s.deleteBlobsLater(ctx, tx, key)
+		})
 		if err != nil {
 			return err
 		}
-		if n, _ := res.RowsAffected(); n == 0 {
-			continue
-		}
-		if err := s.store.Delete(ctx, blobStorageKey(d)); err != nil {
-			s.log.Warn("registry: delete blob", "digest", d, "err", err)
+		if removed {
+			s.regHook("gc-blob-unrecorded", b.Digest, key)
 		}
 	}
 	// 6. Images left empty.
@@ -247,3 +312,20 @@ func (s *Server) registryGC(ctx context.Context) error {
 
 // RunRegistryGC runs one garbage collection pass (tests).
 func (s *Server) RunRegistryGC(ctx context.Context) error { return s.registryGC(ctx) }
+
+// regUnusedLinks matches blob links (rib) no manifest of their image uses,
+// last touched before cutoff.
+func regUnusedLinks(cutoff time.Time) func(bun.QueryBuilder) bun.QueryBuilder {
+	return func(q bun.QueryBuilder) bun.QueryBuilder {
+		return q.Where("rib.created_at < ?", cutoff).
+			Where(`NOT EXISTS (SELECT 1 FROM registry_manifest_refs r JOIN registry_manifests m ON m.id = r.manifest_id
+			WHERE m.image_id = rib.image_id AND r.digest = rib.digest)`)
+	}
+}
+
+// regLockUnusedLinksQuery locks (PostgreSQL) the unused blob links in the
+// (image, digest) order manifest pushes lock links in.
+func regLockUnusedLinksQuery(tx bun.IDB, cutoff time.Time) *bun.SelectQuery {
+	return tx.NewSelect().Model((*model.RegistryImageBlob)(nil)).ColumnExpr("rib.image_id").
+		ApplyQueryBuilder(regUnusedLinks(cutoff)).Order("rib.image_id", "rib.digest").For("UPDATE OF rib")
+}

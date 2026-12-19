@@ -73,8 +73,25 @@ func (s *Server) handleRunnerUploadArtifact(w http.ResponseWriter, r *http.Reque
 		apierr.Write(w, apierr.Conflict("an artifact named %q already exists in this run; use a different name or set overwrite: true", name))
 		return
 	}
+	limit := mb(cs.ArtifactMaxMB)
+	quota := mb(cs.ArtifactQuotaMB)
+	if quota > 0 {
+		// A first look, to stop the upload early; the transaction below
+		// checks again, as another upload may have taken the room since.
+		used, err := artifactQuotaUsed(ctx, s.db, j, name, s.now())
+		if err != nil {
+			apierr.Write(w, apierr.From(err))
+			return
+		}
+		left := quota - used
+		if left <= 0 {
+			apierr.Write(w, apierr.Validation("this repository's artifacts use its whole %d MB quota; delete old artifacts or ask an admin to raise artifact_quota_mb", cs.ArtifactQuotaMB))
+			return
+		}
+		limit = min(limit, left)
+	}
 	key := blobKey("artifacts", j.RepoID, ".zip")
-	size, sum, err := s.putBlob(ctx, key, r.Body, r.ContentLength, mb(cs.ArtifactMaxMB), "artifact "+strconv.Quote(name))
+	size, sum, err := s.putBlob(ctx, key, r.Body, r.ContentLength, limit, "artifact "+strconv.Quote(name))
 	if err != nil {
 		apierr.Write(w, apierr.From(err))
 		return
@@ -82,8 +99,27 @@ func (s *Server) handleRunnerUploadArtifact(w http.ResponseWriter, r *http.Reque
 	now := s.now()
 	a := &model.Artifact{RepoID: j.RepoID, RunID: j.RunID, JobID: &j.ID, JobName: j.Name, Attempt: j.Attempt, Name: name,
 		Size: size, SHA256: sum, BlobKey: key, CreatedAt: now, ExpiresAt: now.Add(time.Duration(days) * 24 * time.Hour)}
+	if s.ci.artifactStaged != nil {
+		s.ci.artifactStaged()
+	}
 	var old []*model.Artifact
 	err = s.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+		if quota > 0 {
+			// Uploads to one repository record their artifacts one at a
+			// time, each counting the others', so together they stay
+			// within the quota.
+			if err := s.lockArtifactQuota(ctx, tx, j.RepoID); err != nil {
+				return err
+			}
+			used, err := artifactQuotaUsed(ctx, tx, j, name, now)
+			if err != nil {
+				return err
+			}
+			if used+size > quota {
+				return apierr.Validation("artifact %q (%d bytes) doesn't fit in this repository's %d MB artifact quota (%d bytes used); delete old artifacts or ask an admin to raise artifact_quota_mb",
+					name, size, cs.ArtifactQuotaMB, used)
+			}
+		}
 		if err := tx.NewSelect().Model(&old).Where("run_id = ? AND attempt = ? AND name = ?", j.RunID, j.Attempt, name).Scan(ctx); err != nil {
 			return err
 		}
@@ -94,22 +130,48 @@ func (s *Server) handleRunnerUploadArtifact(w http.ResponseWriter, r *http.Reque
 			if _, err := tx.NewDelete().Model((*model.Artifact)(nil)).Where("id = ?", old[0].ID).Exec(ctx); err != nil {
 				return err
 			}
+			if err := s.deleteBlobsLater(ctx, tx, old[0].BlobKey); err != nil {
+				return err
+			}
 		}
 		_, err := tx.NewInsert().Model(a).Exec(ctx)
 		return err
 	})
 	if err != nil {
+		// Nothing references the new blob: delete it at once.
 		_ = s.store.Delete(context.WithoutCancel(ctx), key)
 		apierr.Write(w, apierr.From(err))
 		return
 	}
-	for _, o := range old {
-		if err := s.store.Delete(ctx, o.BlobKey); err != nil {
-			s.log.Warn("delete replaced artifact blob", "key", o.BlobKey, "err", err)
-		}
-	}
 	w.WriteHeader(http.StatusCreated)
 	writeJSON(w, runnerapi.Artifact{ID: a.ID, Name: a.Name, Size: a.Size, SHA256: a.SHA256, Attempt: a.Attempt, JobName: a.JobName})
+}
+
+// artifactQuotaUsed is how much of its repository's artifact quota an
+// upload by job j named name finds used: the unexpired artifacts, less the
+// one of that name in j's attempt that the upload replaces.
+func artifactQuotaUsed(ctx context.Context, db bun.IDB, j *model.Job, name string, now time.Time) (int64, error) {
+	var used int64
+	err := db.NewSelect().Model((*model.Artifact)(nil)).ColumnExpr("COALESCE(SUM(size), 0)").
+		Where("repo_id = ? AND expires_at > ?", j.RepoID, now).
+		Where("NOT (run_id = ? AND attempt = ? AND name = ?)", j.RunID, j.Attempt, name).Scan(ctx, &used)
+	return used, err
+}
+
+// artifactQuotaLockKey is the first key of the two-key advisory locks that
+// serialise a repository's artifact uploads on Postgres (see
+// ciRepoLockKey). Nothing else is locked while it is held, besides the
+// artifact rows it guards, so it has no place in the CI lock order.
+const artifactQuotaLockKey = 7420003
+
+// lockArtifactQuota serialises recording artifacts in a repository until
+// tx ends (Postgres; SQLite runs one transaction at a time).
+func (s *Server) lockArtifactQuota(ctx context.Context, tx bun.IDB, repoID int64) error {
+	if !s.db.IsPostgres() {
+		return nil
+	}
+	_, err := tx.ExecContext(ctx, "SELECT pg_advisory_xact_lock(?, ?)", artifactQuotaLockKey, int32(repoID&0x7fffffff))
+	return err
 }
 
 // runArtifacts returns the newest artifact of each name from attempts up
@@ -307,27 +369,23 @@ func (a *api) DeleteArtifact(ctx context.Context, req apigen.DeleteArtifactReque
 	return apigen.DeleteArtifact204Response{}, nil
 }
 
-// deleteArtifacts removes blobs, then rows. A blob that can't be deleted
-// keeps its row so the janitor retries.
+// deleteArtifacts deletes artifacts' rows and queues their blobs for
+// deletion after the grace period (see deleteBlobsLater).
 func (s *Server) deleteArtifacts(ctx context.Context, arts []*model.Artifact) error {
-	var ids []int64
-	var firstErr error
-	for _, a := range arts {
-		if err := s.store.Delete(ctx, a.BlobKey); err != nil {
-			s.log.Warn("delete artifact blob", "key", a.BlobKey, "err", err)
-			if firstErr == nil {
-				firstErr = err
-			}
-			continue
-		}
-		ids = append(ids, a.ID)
+	if len(arts) == 0 {
+		return nil
 	}
-	if len(ids) > 0 {
-		if _, err := s.db.NewDelete().Model((*model.Artifact)(nil)).Where("id IN (?)", bun.List(ids)).Exec(ctx); err != nil {
+	ids := make([]int64, len(arts))
+	keys := make([]string, len(arts))
+	for i, a := range arts {
+		ids[i], keys[i] = a.ID, a.BlobKey
+	}
+	return s.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+		if _, err := tx.NewDelete().Model((*model.Artifact)(nil)).Where("id IN (?)", bun.List(ids)).Exec(ctx); err != nil {
 			return err
 		}
-	}
-	return firstErr
+		return s.deleteBlobsLater(ctx, tx, keys...)
+	})
 }
 
 // expireArtifacts deletes artifacts past their expiry.

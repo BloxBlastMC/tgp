@@ -33,39 +33,53 @@ func (a *api) Login(ctx context.Context, req apigen.LoginRequestObject) (apigen.
 	}
 	ip := clientIP(r)
 	ident := strings.ToLower(strings.TrimSpace(b.Username))
-	userKey, ipKey := "user:"+ident, "ip:"+ip
-	if blocked, until := s.userLimiter.Blocked(userKey); blocked {
+	// Attempts are reserved before the password check and only given back
+	// if they don't fail, so a burst of concurrent guesses can't slip past
+	// the limits while earlier ones are still being checked.
+	att := &loginAttempts{s: s}
+	defer att.finish()
+	if ok, until := att.reserve(s.ipLimiter, "ip:"+ip); !ok {
 		return nil, rateLimited(until)
 	}
-	if blocked, until := s.ipLimiter.Blocked(ipKey); blocked {
+	if ok, until := att.reserve(s.userLimiter, "user:"+ident); !ok {
 		return nil, rateLimited(until)
 	}
-	fail := func(reason string, u *model.User) error {
-		s.userLimiter.Fail(userKey)
-		s.ipLimiter.Fail(ipKey)
+	fail := func(reason string, u *model.User, err error) error {
+		att.failed = true
 		e := audit.Entry{Actor: u, ActorName: ident, Action: audit.LoginFailed, TargetType: "user", Target: ident, IP: ip, Details: map[string]any{"reason": reason}}
 		if err := audit.Record(ctx, s.db, e); err != nil {
 			s.log.Warn("audit login failure", "err", err)
 		}
-		return errBadCredentials
+		return err
 	}
 
 	u := new(model.User)
 	err := s.db.NewSelect().Model(u).Where("username = ? OR (email != '' AND email = ?)", ident, ident).Limit(1).Scan(ctx)
 	if errors.Is(err, sql.ErrNoRows) {
-		auth.BurnPasswordCheck(b.Password)
-		return nil, fail("unknown_user", nil)
+		if _, err := s.checkPassword(ctx, b.Password, ""); err != nil {
+			return nil, err
+		}
+		return nil, fail("unknown_user", nil, errBadCredentials)
 	} else if err != nil {
 		return nil, err
 	}
-	if err := auth.VerifyPassword(b.Password, u.PasswordHash); err != nil {
-		return nil, fail("bad_password", u)
+	// One budget per account too, so its username and email don't each
+	// get their own.
+	if ok, until := att.reserve(s.userLimiter, accountLimitKey(u)); !ok {
+		return nil, rateLimited(until)
+	}
+	ok, err := s.checkPassword(ctx, b.Password, u.PasswordHash)
+	if err != nil {
+		return nil, err
+	}
+	if !ok {
+		return nil, fail("bad_password", u, errBadCredentials)
 	}
 	if u.Disabled {
 		return nil, apierr.Forbidden("this account is disabled; contact an admin")
 	}
 	now := time.Now().UTC()
-	if u.MustChangePassword && u.TempPasswordExpiresAt != nil && now.After(*u.TempPasswordExpiresAt) {
+	if tempPasswordExpired(u, now) {
 		return nil, apierr.Unauthenticated("your temporary password has expired; ask an admin to reset it")
 	}
 
@@ -78,9 +92,7 @@ func (a *api) Login(ctx context.Context, req apigen.LoginRequestObject) (apigen.
 				return nil, err
 			}
 			if !ok {
-				s.userLimiter.Fail(userKey)
-				s.ipLimiter.Fail(ipKey)
-				return nil, apierr.New(http.StatusUnauthorized, apierr.CodeTOTPRequired, "invalid or already used two-factor code")
+				return nil, fail("bad_totp", u, apierr.New(http.StatusUnauthorized, apierr.CodeTOTPRequired, "invalid or already used two-factor code"))
 			}
 		case recovery != "":
 			ok, err := s.consumeRecoveryCode(ctx, u, recovery, now)
@@ -88,9 +100,7 @@ func (a *api) Login(ctx context.Context, req apigen.LoginRequestObject) (apigen.
 				return nil, err
 			}
 			if !ok {
-				s.userLimiter.Fail(userKey)
-				s.ipLimiter.Fail(ipKey)
-				return nil, apierr.New(http.StatusUnauthorized, apierr.CodeTOTPRequired, "invalid or already used recovery code")
+				return nil, fail("bad_recovery_code", u, apierr.New(http.StatusUnauthorized, apierr.CodeTOTPRequired, "invalid or already used recovery code"))
 			}
 			_ = audit.Record(ctx, s.db, audit.Entry{Actor: u, Action: audit.RecoveryCodeUsed, TargetType: "user", Target: u.Username, IP: ip})
 		default:
@@ -105,11 +115,93 @@ func (a *api) Login(ctx context.Context, req apigen.LoginRequestObject) (apigen.
 	if _, err := s.db.NewUpdate().Model(u).Column("last_login_at").WherePK().Exec(ctx); err != nil {
 		return nil, err
 	}
-	s.userLimiter.Reset(userKey)
+	att.succeeded = true
 	if err := audit.Record(ctx, s.db, audit.Entry{Actor: u, Action: audit.LoginSuccess, TargetType: "user", Target: u.Username, IP: ip}); err != nil {
 		return nil, err
 	}
 	return apigen.Login200JSONResponse(sessionResponse(&Principal{User: u, Method: MethodSession})), nil
+}
+
+// loginAttempts tracks the rate-limit attempts one login reserved. When the
+// login ends they count as failures if it failed; otherwise they are given
+// back, and a successful login also clears the account's earlier failures.
+type loginAttempts struct {
+	s         *Server
+	keys      []limiterKey
+	failed    bool
+	succeeded bool
+}
+
+type limiterKey struct {
+	l   *auth.FailureLimiter
+	key string
+}
+
+func (a *loginAttempts) reserve(l *auth.FailureLimiter, key string) (bool, time.Time) {
+	ok, until := l.Attempt(key)
+	if ok {
+		a.keys = append(a.keys, limiterKey{l, key})
+	}
+	return ok, until
+}
+
+func (a *loginAttempts) finish() {
+	if a.failed {
+		return
+	}
+	for _, k := range a.keys {
+		if a.succeeded && k.l == a.s.userLimiter {
+			k.l.Reset(k.key)
+		} else {
+			k.l.Release(k.key)
+		}
+	}
+}
+
+// accountLimitKey is the per-account rate-limit key shared by login and
+// password re-checks.
+func accountLimitKey(u *model.User) string { return fmt.Sprintf("uid:%d", u.ID) }
+
+// tempPasswordExpired reports whether u still has to replace a temporary
+// password that has expired.
+func tempPasswordExpired(u *model.User, now time.Time) bool {
+	return u.MustChangePassword && u.TempPasswordExpiresAt != nil && now.After(*u.TempPasswordExpiresAt)
+}
+
+// checkPassword verifies pw against hash (an empty hash burns the same time
+// and fails). Each argon2id check needs ~19 MiB, so checks run under a
+// concurrency cap: a flood of logins queues instead of exhausting memory.
+func (s *Server) checkPassword(ctx context.Context, pw, hash string) (bool, error) {
+	select {
+	case s.pwSem <- struct{}{}:
+	case <-ctx.Done():
+		return false, ctx.Err()
+	}
+	defer func() { <-s.pwSem }()
+	if hash == "" {
+		auth.BurnPasswordCheck(pw)
+		return false, nil
+	}
+	return auth.VerifyPassword(pw, hash) == nil, nil
+}
+
+// verifyOwnPassword re-checks a signed-in user's password, under the same
+// per-account rate limit as login. wrong is returned for a bad password.
+func (s *Server) verifyOwnPassword(ctx context.Context, u *model.User, pw string, wrong error) error {
+	key := accountLimitKey(u)
+	if ok, until := s.userLimiter.Attempt(key); !ok {
+		return rateLimited(until)
+	}
+	ok, err := s.checkPassword(ctx, pw, u.PasswordHash)
+	if err != nil {
+		s.userLimiter.Release(key)
+		return err
+	}
+	if !ok {
+		return wrong
+	}
+	s.userLimiter.Release(key)
+	return nil
 }
 
 // consumeTOTP verifies code and records its time step so it can't be reused.
@@ -184,13 +276,15 @@ func (a *api) ChangePassword(ctx context.Context, req apigen.ChangePasswordReque
 		return nil, apierr.BadRequest("missing request body")
 	}
 	u := p.User
-	key := "user:" + u.Username
-	if blocked, until := s.userLimiter.Blocked(key); blocked {
-		return nil, rateLimited(until)
+	if tempPasswordExpired(u, time.Now().UTC()) {
+		// A session opened with a temporary password can't outlive it.
+		if _, err := s.db.NewDelete().Model((*model.Session)(nil)).Where("user_id = ?", u.ID).Exec(ctx); err != nil {
+			return nil, err
+		}
+		return nil, apierr.Unauthenticated("your temporary password has expired; ask an admin to reset it")
 	}
-	if err := auth.VerifyPassword(b.CurrentPassword, u.PasswordHash); err != nil {
-		s.userLimiter.Fail(key)
-		return nil, apierr.Validation("current password is incorrect")
+	if err := s.verifyOwnPassword(ctx, u, b.CurrentPassword, apierr.Validation("current password is incorrect")); err != nil {
+		return nil, err
 	}
 	if err := auth.ValidatePassword(b.NewPassword); err != nil {
 		return nil, apierr.Validation("%v", err)
@@ -240,14 +334,6 @@ func (a *api) ListUsers(ctx context.Context, _ apigen.ListUsersRequestObject) (a
 }
 
 // requirePassword re-checks the caller's password for sensitive actions.
-func (s *Server) requirePassword(u *model.User, pw string) error {
-	key := "user:" + u.Username
-	if blocked, until := s.userLimiter.Blocked(key); blocked {
-		return rateLimited(until)
-	}
-	if err := auth.VerifyPassword(pw, u.PasswordHash); err != nil {
-		s.userLimiter.Fail(key)
-		return apierr.Validation("password is incorrect")
-	}
-	return nil
+func (s *Server) requirePassword(ctx context.Context, u *model.User, pw string) error {
+	return s.verifyOwnPassword(ctx, u, pw, apierr.Validation("password is incorrect"))
 }

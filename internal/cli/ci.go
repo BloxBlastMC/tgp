@@ -491,6 +491,16 @@ usually what you need to fix a build. --follow streams a running job's log.`,
 	return withOutput(cmd, "[]RunLogLine")
 }
 
+// runFailedErr is `run watch --exit-status`'s error for a completed run
+// that didn't succeed, or nil. A run can complete without a conclusion.
+func runFailedErr(run *apigen.WorkflowRunDetail, silent bool) error {
+	if run.Conclusion != nil && *run.Conclusion == apigen.ConclusionSuccess {
+		return nil
+	}
+	return &Error{Code: "run_failed", Exit: ExitError, silent: silent,
+		Message: fmt.Sprintf("run #%d %s", run.Number, orDefault(deref(strConclusion(run.Conclusion)), "completed without a conclusion"))}
+}
+
 func newRunWatchCmd(a *app) *cobra.Command {
 	var (
 		repoFlag   string
@@ -529,8 +539,8 @@ func newRunWatchCmd(a *app) *cobra.Command {
 					if err := a.print(cmd, run, func(w io.Writer) error { return a.printRun(w, run) }); err != nil {
 						return err
 					}
-					if exitStatus && (run.Conclusion == nil || *run.Conclusion != apigen.ConclusionSuccess) {
-						return &Error{Code: "run_failed", Exit: ExitError, Message: fmt.Sprintf("run #%d %s", run.Number, *run.Conclusion), silent: !a.out.jsonMode()}
+					if exitStatus {
+						return runFailedErr(run, !a.out.jsonMode())
 					}
 					return nil
 				}
@@ -986,6 +996,7 @@ func newPRChecksCmd(a *app) *cobra.Command {
 						keep = []apigen.Check{}
 					}
 					cs.Checks = keep
+					summarizeChecks(&cs)
 				}
 				if watch && cs.State == apigen.CheckSummaryStatePending {
 					if !a.out.jsonMode() {
@@ -1037,6 +1048,35 @@ func newPRChecksCmd(a *app) *cobra.Command {
 	return withOutput(cmd, "CheckSummary")
 }
 
+// summarizeChecks recomputes the counts and state of cs from cs.Checks and
+// cs.MissingRequired, by the server's rules (commitChecks), after the
+// checks were filtered.
+func summarizeChecks(cs *apigen.CheckSummary) {
+	cs.Total, cs.Pending, cs.Succeeded, cs.Skipped, cs.Failed = len(cs.Checks), 0, 0, 0, 0
+	for _, c := range cs.Checks {
+		switch {
+		case c.Status != apigen.JobStatusCompleted:
+			cs.Pending++
+		case c.Conclusion != nil && *c.Conclusion == apigen.ConclusionSuccess:
+			cs.Succeeded++
+		case c.Conclusion != nil && *c.Conclusion == apigen.ConclusionSkipped:
+			cs.Skipped++
+		default:
+			cs.Failed++
+		}
+	}
+	switch {
+	case cs.Failed > 0:
+		cs.State = apigen.CheckSummaryStateFailure
+	case cs.Pending > 0 || len(cs.MissingRequired) > 0:
+		cs.State = apigen.CheckSummaryStatePending
+	case cs.Total > 0:
+		cs.State = apigen.CheckSummaryStateSuccess
+	default:
+		cs.State = apigen.CheckSummaryStateNone
+	}
+}
+
 // ---- tgp admin runner / ci ----
 
 func newAdminRunnerCmd(a *app) *cobra.Command {
@@ -1083,9 +1123,9 @@ func newAdminRunnerCmd(a *app) *cobra.Command {
 						}
 					}
 					rows[i] = []string{strconv.FormatInt(rn.Id, 10), rn.Name, string(rn.Status), fmt.Sprintf("%d/%d", rn.Busy, rn.Capacity),
-						strings.Join(rn.Labels, ","), load, ago(rn.LastSeenAt)}
+						strings.Join(rn.Labels, ","), runnerRepos(&rn, ","), load, ago(rn.LastSeenAt)}
 				}
-				return printTable(w, a.io, []string{"id", "name", "status", "busy", "labels", "load", "seen"}, rows)
+				return printTable(w, a.io, []string{"id", "name", "status", "busy", "labels", "repos", "load", "seen"}, rows)
 			})
 		},
 	}
@@ -1139,13 +1179,21 @@ func newAdminRunnerCmd(a *app) *cobra.Command {
 		},
 	}
 	token.Flags().IntVar(&hours, "expires-in", 24, "hours until the token expires (1-720)")
-	var name string
-	var disable, enable bool
+	var name, repos string
+	var disable, enable, allRepos bool
 	edit := &cobra.Command{
 		Use:   "edit ID",
-		Short: "Rename, disable or enable a runner",
-		Long:  "A disabled runner finishes its current jobs but gets no new ones.",
-		Args:  cobra.ExactArgs(1),
+		Short: "Rename, disable, enable or restrict a runner",
+		Long: `A disabled runner finishes its current jobs but gets no new ones.
+
+--repos restricts the runner to jobs of those repositories; --all-repos
+lifts the restriction. Restrict every runner that runs host jobs
+(container: none): a host job can read the runner's token, and with it
+receive every job the runner may run, other repositories' secrets
+included.`,
+		Example: `  tgp admin runner edit 3 --repos game,engine
+  tgp admin runner edit 3 --all-repos`,
+		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			id, err := strconv.ParseInt(args[0], 10, 64)
 			if err != nil {
@@ -1165,8 +1213,19 @@ func newAdminRunnerCmd(a *app) *cobra.Command {
 				f := false
 				body.Disabled = &f
 			}
-			if body.Name == nil && body.Disabled == nil {
-				return usageErr("nothing to change; use --name, --disable or --enable")
+			switch {
+			case allRepos:
+				t := true
+				body.AllRepos = &t
+			case cmd.Flags().Changed("repos"):
+				list := splitList(repos)
+				if len(list) == 0 {
+					return usageErr("--repos needs at least one repository; use --all-repos to lift the restriction")
+				}
+				body.Repos = &list
+			}
+			if body.Name == nil && body.Disabled == nil && body.Repos == nil && body.AllRepos == nil {
+				return usageErr("nothing to change; use --name, --disable, --enable, --repos or --all-repos")
 			}
 			c, err := a.client()
 			if err != nil {
@@ -1181,7 +1240,13 @@ func newAdminRunnerCmd(a *app) *cobra.Command {
 				return err
 			}
 			return a.print(cmd, rn, func(w io.Writer) error {
-				_, err := fmt.Fprintf(w, "%s Runner %s is %s\n", a.io.SuccessIcon(), rn.Name, rn.Status)
+				if _, err := fmt.Fprintf(w, "%s Runner %s is %s\n", a.io.SuccessIcon(), rn.Name, rn.Status); err != nil {
+					return err
+				}
+				if body.Repos == nil && body.AllRepos == nil {
+					return nil
+				}
+				_, err := fmt.Fprintf(w, "Runs jobs of: %s\n", runnerRepos(rn, ", "))
 				return err
 			})
 		},
@@ -1189,6 +1254,9 @@ func newAdminRunnerCmd(a *app) *cobra.Command {
 	edit.Flags().StringVar(&name, "name", "", "new name")
 	edit.Flags().BoolVar(&disable, "disable", false, "stop giving it jobs")
 	edit.Flags().BoolVar(&enable, "enable", false, "give it jobs again")
+	edit.Flags().StringVar(&repos, "repos", "", "comma-separated repositories it may run jobs of (replaces the current list)")
+	edit.Flags().BoolVar(&allRepos, "all-repos", false, "let it run jobs of every repository")
+	edit.MarkFlagsMutuallyExclusive("repos", "all-repos")
 	var yes bool
 	del := &cobra.Command{
 		Use:   "delete ID",
@@ -1227,9 +1295,21 @@ func newAdminRunnerCmd(a *app) *cobra.Command {
 	return cmd
 }
 
+// runnerRepos describes which repositories' jobs a runner runs.
+func runnerRepos(rn *apigen.Runner, sep string) string {
+	switch {
+	case rn.AllRepos:
+		return "all"
+	case len(rn.Repos) == 0:
+		return "none" // restricted to repositories that were deleted
+	}
+	return strings.Join(rn.Repos, sep)
+}
+
 func printRunner(a *app, w io.Writer, rn *apigen.Runner) error {
 	kv := [][2]string{
 		{"name", rn.Name}, {"status", string(rn.Status)}, {"labels", strings.Join(rn.Labels, ", ")},
+		{"repositories", runnerRepos(rn, ", ")},
 		{"busy", fmt.Sprintf("%d of %d", rn.Busy, rn.Capacity)}, {"version", rn.Version}, {"platform", rn.Os + "/" + rn.Arch},
 		{"last seen", ago(rn.LastSeenAt)},
 	}
@@ -1259,7 +1339,7 @@ var ciSettingKeys = map[string]string{
 	"default_cpus": "float", "max_cpus": "float", "default_memory_mb": "int", "max_memory_mb": "int",
 	"default_pids": "int", "max_pids": "int", "default_timeout_minutes": "int", "max_timeout_minutes": "int",
 	"max_log_mb": "int", "log_retention_days": "int", "cancel_superseded": "bool",
-	"artifact_max_mb": "int", "artifact_retention_days": "int", "cache_quota_mb": "int", "cache_retention_days": "int",
+	"artifact_max_mb": "int", "artifact_retention_days": "int", "artifact_quota_mb": "int", "cache_quota_mb": "int", "cache_retention_days": "int",
 	"release_asset_max_mb": "int",
 }
 
@@ -1373,6 +1453,7 @@ func printCISettings(a *app, w io.Writer, s *apigen.CISettings) error {
 		{"log_retention_days", lim(s.LogRetentionDays)},
 		{"artifact_max_mb", strconv.Itoa(s.ArtifactMaxMb)},
 		{"artifact_retention_days", strconv.Itoa(s.ArtifactRetentionDays)},
+		{"artifact_quota_mb (per repo)", lim(s.ArtifactQuotaMb)},
 		{"cache_quota_mb (per repo)", lim(s.CacheQuotaMb)},
 		{"cache_retention_days (unused)", strconv.Itoa(s.CacheRetentionDays)},
 		{"release_asset_max_mb", strconv.Itoa(s.ReleaseAssetMaxMb)},

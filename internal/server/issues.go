@@ -317,7 +317,7 @@ func (s *Server) applyMeta(ctx context.Context, tx bun.IDB, repo *model.Repo, is
 		if len(want) > maxAssignees {
 			return apierr.Validation("at most %d assignees", maxAssignees)
 		}
-		uc := s.users()
+		uc := s.usersIn(tx)
 		have := map[int64]bool{}
 		for _, id := range curIDs {
 			have[id] = true

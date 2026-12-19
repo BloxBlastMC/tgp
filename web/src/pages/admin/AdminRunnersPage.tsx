@@ -1,15 +1,18 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link } from '@tanstack/react-router'
-import { Cpu, Hourglass, Info, Layers, MoreHorizontal, Pencil, Play, Plus, Power, PowerOff, Trash2 } from 'lucide-react'
+import { AlertTriangle, Cpu, FolderGit2, Hourglass, Info, Layers, MoreHorizontal, Pencil, Play, Plus, Power, PowerOff, Trash2 } from 'lucide-react'
 import { useState } from 'react'
 import { api, errorMessage, unwrap, type Runner, type Schemas } from '../../api/client'
 import { runnersQuery } from '../../api/queries'
+import { runnerRepoAccess } from '../../lib/ci'
 import { Container, SubHeader } from '../../components/Page'
+import { RepoAccessPicker } from '../../components/RepoAccessPicker'
 import {
   Alert,
   Badge,
   Button,
   Card,
+  Checkbox,
   DataTable,
   Dialog,
   EmptyState,
@@ -50,16 +53,19 @@ export function AdminRunnersPage() {
   const toast = useToast()
   const [token, setToken] = useState<Schemas['RunnerRegistrationToken'] | null>(null)
   const [renaming, setRenaming] = useState<Runner | null>(null)
+  const [restricting, setRestricting] = useState<Runner | null>(null)
   const refresh = () => void qc.invalidateQueries({ queryKey: runnersQuery.queryKey })
   const create = useMutation({
     mutationFn: () => unwrap(api.POST('/admin/runners/registration-tokens', { body: { expires_in_hours: 24 } })),
     onSuccess: setToken,
   })
   const update = useMutation({
-    mutationFn: ({ id, ...body }: { id: number; disabled?: boolean; name?: string }) => unwrap(api.PATCH('/admin/runners/{id}', { params: { path: { id } }, body })),
+    mutationFn: ({ id, ...body }: { id: number; disabled?: boolean; name?: string; repos?: string[]; all_repos?: boolean }) =>
+      unwrap(api.PATCH('/admin/runners/{id}', { params: { path: { id } }, body })),
     onSuccess: (r, v) => {
       if (v.disabled !== undefined) toast.success(v.disabled ? `Disabled ${r.name}` : `Enabled ${r.name}`)
       else if (v.name) toast.success(`Renamed to ${r.name}`)
+      else if (v.repos || v.all_repos) toast.success(r.all_repos ? `${r.name} runs jobs of all repositories` : `${r.name} runs jobs of ${r.repos.join(', ')}`)
       refresh()
     },
   })
@@ -115,6 +121,11 @@ export function AdminRunnersPage() {
       ),
     },
     {
+      id: 'repos',
+      header: 'Repositories',
+      cell: (r) => <RunnerRepos runner={r} />,
+    },
+    {
       id: 'jobs',
       header: 'Jobs',
       sortValue: (r) => r.busy,
@@ -158,6 +169,9 @@ export function AdminRunnersPage() {
         >
           <MenuItem icon={<Pencil size={13} />} onSelect={() => setRenaming(r)}>
             Rename
+          </MenuItem>
+          <MenuItem icon={<FolderGit2 size={13} />} onSelect={() => setRestricting(r)}>
+            Repositories…
           </MenuItem>
           <MenuItem icon={r.status === 'disabled' ? <Power size={13} /> : <PowerOff size={13} />} onSelect={() => update.mutate({ id: r.id, disabled: r.status !== 'disabled' })}>
             {r.status === 'disabled' ? 'Enable' : 'Disable'}
@@ -241,6 +255,15 @@ export function AdminRunnersPage() {
           <Field label="Token">{() => <SecretValue value={token.token} label="Registration token" />}</Field>
         </Dialog>
       )}
+      {restricting && (
+        <ReposDialog
+          runner={restricting}
+          onClose={() => setRestricting(null)}
+          onSave={(repos) =>
+            update.mutateAsync({ id: restricting.id, ...(repos === 'all' ? { all_repos: true } : { repos }) }).then(() => setRestricting(null))
+          }
+        />
+      )}
       {renaming && <RenameDialog runner={renaming} onClose={() => setRenaming(null)} onSave={(name) => update.mutateAsync({ id: renaming.id, name }).then(() => setRenaming(null))} />}
     </Container>
   )
@@ -274,6 +297,87 @@ function RenameDialog({ runner, onClose, onSave }: { runner: Runner; onClose: ()
       }
     >
       <Field label="Name">{(id) => <Input id={id} value={name} onChange={(e) => setName(e.target.value)} autoFocus />}</Field>
+    </Dialog>
+  )
+}
+
+const hostRisk =
+  'This runner runs host jobs (container: none) for every repository. A host job can read the runner’s token and use it to receive any job this runner may run, including other repositories’ secrets. Restrict it to repositories whose writers may see each other’s secrets.'
+
+function RunnerRepos({ runner }: { runner: Runner }) {
+  const access = runnerRepoAccess(runner)
+  if (access.kind === 'none') {
+    return (
+      <Tooltip content="It was restricted to repositories that have since been deleted, so it runs no jobs.">
+        <span tabIndex={0} className="inline-flex rounded-md focus-visible:outline-2 focus-visible:outline-accent">
+          <Badge tone="warning">No repositories</Badge>
+        </span>
+      </Tooltip>
+    )
+  }
+  if (access.kind === 'all') {
+    return (
+      <span className="flex items-center gap-1.5 text-sm text-fg-muted">
+        All repositories
+        {access.unrestrictedHost && (
+          <Tooltip content={hostRisk}>
+            <span tabIndex={0} className="inline-flex rounded-md text-warning focus-visible:outline-2 focus-visible:outline-accent" aria-label="Unrestricted host runner">
+              <AlertTriangle size={13} aria-hidden />
+            </span>
+          </Tooltip>
+        )}
+      </span>
+    )
+  }
+  return (
+    <div className="flex max-w-64 flex-wrap gap-1 py-1">
+      {access.repos.map((name) => (
+        <Link key={name} to="/$repo" params={{ repo: name }} className="rounded-md hover:text-accent">
+          <Badge>{name}</Badge>
+        </Link>
+      ))}
+    </div>
+  )
+}
+
+function ReposDialog({ runner, onClose, onSave }: { runner: Runner; onClose: () => void; onSave: (repos: string[] | 'all') => Promise<unknown> }) {
+  const [all, setAll] = useState(runner.all_repos)
+  const [repos, setRepos] = useState<string[]>(runner.repos)
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState<unknown>(null)
+  const host = runner.host_mode === 'trusted' || runner.host_mode === 'all'
+  return (
+    <Dialog
+      open
+      onClose={onClose}
+      title={`Repositories for ${runner.name}`}
+      description="Which repositories’ jobs this runner may run. The server enforces it, whatever the runner reports; jobs it is running now keep running."
+      footer={
+        <>
+          <Button variant="ghost" onClick={onClose}>
+            Cancel
+          </Button>
+          <Button
+            variant="primary"
+            loading={busy}
+            disabled={!all && repos.length === 0}
+            onClick={() => {
+              setBusy(true)
+              setError(null)
+              void onSave(all ? 'all' : repos)
+                .catch(setError)
+                .finally(() => setBusy(false))
+            }}
+          >
+            Save
+          </Button>
+        </>
+      }
+    >
+      <Checkbox checked={all} onChange={setAll} label="All repositories" hint="Including repositories created later." />
+      {!all && <RepoAccessPicker selected={repos} onChange={setRepos} />}
+      {all && host && <Alert tone="warning">{hostRisk}</Alert>}
+      {error != null && <Alert>{errorMessage(error)}</Alert>}
     </Dialog>
   )
 }

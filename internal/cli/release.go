@@ -4,6 +4,7 @@ import (
 	"archive/zip"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -13,6 +14,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -22,9 +24,110 @@ import (
 
 // ---- transfers ----
 
+// Transfers have no overall timeout, so large files work on slow links;
+// instead the server must start answering within transferHeaderTimeout of
+// the request being sent, and a transfer fails once no data has moved for
+// transferStallTimeout.
+var (
+	transferHeaderTimeout = time.Minute
+	transferStallTimeout  = 2 * time.Minute
+)
+
+// transferTransport is the HTTP transport of transfers.
+var transferTransport http.RoundTripper = stallTransport{base: func() *http.Transport {
+	t := http.DefaultTransport.(*http.Transport).Clone()
+	t.ResponseHeaderTimeout = transferHeaderTimeout
+	return t
+}()}
+
+// stallTransport cancels a request whose body (upload) or response body
+// (download) stops moving for transferStallTimeout.
+type stallTransport struct{ base http.RoundTripper }
+
+func (st stallTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	ctx, cancel := context.WithCancel(req.Context())
+	g := &stallGuard{cancel: cancel}
+	g.timer = time.AfterFunc(transferStallTimeout, g.fire)
+	req = req.WithContext(ctx)
+	if req.Body != nil && req.Body != http.NoBody {
+		// The transport reads the next chunk only once the last one was
+		// sent, so the time between reads is the time spent sending.
+		req.Body = &stallBody{rc: req.Body, g: g, upload: true}
+	} else {
+		g.timer.Stop()
+	}
+	resp, err := st.base.RoundTrip(req)
+	g.answered.Store(true)
+	if err != nil {
+		g.timer.Stop()
+		cancel()
+		if g.fired.Load() {
+			return nil, g.err()
+		}
+		return nil, err
+	}
+	g.timer.Stop()
+	resp.Body = &stallBody{rc: resp.Body, g: g}
+	return resp, nil
+}
+
+type stallGuard struct {
+	timer    *time.Timer
+	cancel   context.CancelFunc
+	fired    atomic.Bool
+	answered atomic.Bool // the response arrived; upload reads no longer count
+}
+
+func (g *stallGuard) fire() {
+	g.fired.Store(true)
+	g.cancel()
+}
+
+func (g *stallGuard) err() error {
+	return fmt.Errorf("transfer stalled: no data for %s", transferStallTimeout)
+}
+
+// stallBody times the reads of a request or response body.
+type stallBody struct {
+	rc     io.ReadCloser
+	g      *stallGuard
+	upload bool
+}
+
+func (b *stallBody) Read(p []byte) (int, error) {
+	if b.upload {
+		// Time from one read to the next; stop at the end of the body
+		// (the response header timeout takes over).
+		n, err := b.rc.Read(p)
+		if err != nil {
+			b.g.timer.Stop()
+		} else if !b.g.answered.Load() {
+			b.g.timer.Reset(transferStallTimeout)
+		}
+		return n, err
+	}
+	// Time each read of the response: a slow consumer isn't a stall.
+	b.g.timer.Reset(transferStallTimeout)
+	n, err := b.rc.Read(p)
+	b.g.timer.Stop()
+	if err != nil && err != io.EOF && b.g.fired.Load() {
+		err = b.g.err()
+	}
+	return n, err
+}
+
+func (b *stallBody) Close() error {
+	err := b.rc.Close()
+	if !b.upload {
+		b.g.timer.Stop()
+		b.g.cancel()
+	}
+	return err
+}
+
 // transfer sends a request for a file upload or download: no overall
-// timeout (ctx still applies) and API errors become *Error. The caller
-// closes the response body.
+// timeout (ctx, transferHeaderTimeout and transferStallTimeout still
+// apply) and API errors become *Error. The caller closes the response body.
 func (c *apiClient) transfer(ctx context.Context, method, path string, body io.Reader, size int64) (*http.Response, error) {
 	req, err := http.NewRequestWithContext(ctx, method, c.t.Base+"/api/v1"+path, body)
 	if err != nil {
@@ -37,6 +140,7 @@ func (c *apiClient) transfer(ctx context.Context, method, path string, body io.R
 	tr := *c.trans
 	hc := *tr.hc
 	hc.Timeout = 0
+	hc.Transport = transferTransport
 	tr.hc = &hc
 	return tr.Do(req)
 }
@@ -751,12 +855,17 @@ func newArtifactListCmd(a *app) *cobra.Command {
 func newArtifactDownloadCmd(a *app) *cobra.Command {
 	var repoFlag, dir string
 	var names []string
+	var clobber bool
 	cmd := &cobra.Command{
 		Use:   "download [RUN]",
 		Short: "Download and unpack a run's artifacts",
 		Long: `Download artifacts of a run (default: the latest run of the current branch)
 and unpack them. With one --name, files go straight into --dir; otherwise
-each artifact goes into its own directory named after it.`,
+each artifact goes into its own directory named after it.
+
+Existing files are left alone (the download fails) unless --clobber is
+given. Entries inside a .git directory are refused, and unpacked files
+aren't executable (artifacts come from CI, which runs pull request code).`,
 		Example: `  tgp artifact download 42 -n dist -D build
   tgp artifact download          # every artifact of the latest run`,
 		Args: cobra.MaximumNArgs(1),
@@ -791,10 +900,13 @@ each artifact goes into its own directory named after it.`,
 			for _, x := range pick {
 				to := dir
 				if len(names) != 1 {
+					if x.Name == "" || x.Name == "." || x.Name == ".." || strings.ContainsAny(x.Name, `/\`) || isGitDir(x.Name) {
+						return fmt.Errorf("artifact name %q can't be used as a directory name; download it with -n and -D", x.Name)
+					}
 					to = filepath.Join(dir, x.Name)
 				}
 				a.io.Progressf("Downloading %s (%s)", x.Name, humanSize(x.SizeBytes))
-				files, err := a.downloadArtifact(cmd.Context(), c, repo, x, to)
+				files, err := a.downloadArtifact(cmd.Context(), c, repo, x, to, clobber)
 				if err != nil {
 					return err
 				}
@@ -811,11 +923,12 @@ each artifact goes into its own directory named after it.`,
 	addRepoFlag(cmd, &repoFlag)
 	cmd.Flags().StringArrayVarP(&names, "name", "n", nil, "only this artifact (repeatable)")
 	cmd.Flags().StringVarP(&dir, "dir", "D", ".", "directory to unpack into")
+	cmd.Flags().BoolVar(&clobber, "clobber", false, "overwrite existing files")
 	return withOutput(cmd, "[]DownloadedArtifact")
 }
 
 // downloadArtifact fetches an artifact's zip and unpacks it into dir.
-func (a *app) downloadArtifact(ctx context.Context, c *apiClient, repo string, x apigen.Artifact, dir string) (int, error) {
+func (a *app) downloadArtifact(ctx context.Context, c *apiClient, repo string, x apigen.Artifact, dir string, clobber bool) (int, error) {
 	resp, err := c.transfer(ctx, http.MethodGet, fmt.Sprintf("/repos/%s/artifacts/%d/zip", url.PathEscape(repo), x.Id), nil, 0)
 	if err != nil {
 		return 0, err
@@ -836,16 +949,26 @@ func (a *app) downloadArtifact(ctx context.Context, c *apiClient, repo string, x
 	if err != nil {
 		return 0, fmt.Errorf("artifact %s isn't a valid zip: %w", x.Name, err)
 	}
-	return unzip(zr, dir)
+	return unzip(zr, dir, clobber)
 }
 
 // unzip extracts regular files and directories; entries can't escape dir.
-func unzip(zr *zip.Reader, dir string) (int, error) {
+// Artifacts are built by CI from code anyone with a pull request controls,
+// so nothing is written into a .git directory, existing files are only
+// replaced with clobber (never through a symlink), and files aren't made
+// executable.
+func unzip(zr *zip.Reader, dir string, clobber bool) (int, error) {
 	root, err := filepath.Abs(dir)
 	if err != nil {
 		return 0, err
 	}
-	n := 0
+	// Check every entry before writing anything.
+	type entry struct {
+		zf  *zip.File
+		dst string
+	}
+	var entries []entry
+	seen := map[string]bool{}
 	for _, zf := range zr.File {
 		name := path.Clean("/" + strings.ReplaceAll(zf.Name, "\\", "/"))
 		if name == "/" {
@@ -853,31 +976,58 @@ func unzip(zr *zip.Reader, dir string) (int, error) {
 		}
 		dst := filepath.Join(root, filepath.FromSlash(name))
 		if !strings.HasPrefix(dst, root+string(filepath.Separator)) {
-			return n, fmt.Errorf("zip entry %q escapes the destination", zf.Name)
+			return 0, fmt.Errorf("zip entry %q escapes the destination", zf.Name)
 		}
-		if zf.FileInfo().IsDir() {
-			if err := os.MkdirAll(dst, 0o755); err != nil {
+		for _, part := range strings.Split(name, "/") {
+			if isGitDir(part) {
+				return 0, fmt.Errorf("zip entry %q is inside a .git directory", zf.Name)
+			}
+		}
+		isDir := zf.FileInfo().IsDir()
+		if !isDir && !zf.Mode().IsRegular() {
+			continue
+		}
+		if !isDir {
+			if fi, err := os.Lstat(dst); err == nil && (!clobber || fi.IsDir()) {
+				return 0, existsErr(dst, fi.IsDir())
+			}
+			if seen[dst] && !clobber {
+				return 0, fmt.Errorf("zip entry %q appears more than once", zf.Name)
+			}
+			seen[dst] = true
+		}
+		entries = append(entries, entry{zf, dst})
+	}
+	n := 0
+	for _, e := range entries {
+		if e.zf.FileInfo().IsDir() {
+			if err := os.MkdirAll(e.dst, 0o755); err != nil {
 				return n, err
 			}
 			continue
 		}
-		if !zf.Mode().IsRegular() {
-			continue
-		}
-		if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+		if err := os.MkdirAll(filepath.Dir(e.dst), 0o755); err != nil {
 			return n, err
 		}
-		mode := zf.Mode().Perm()
-		if mode == 0 {
-			mode = 0o644
+		if fi, err := os.Lstat(e.dst); err == nil {
+			if !clobber || fi.IsDir() {
+				return n, existsErr(e.dst, fi.IsDir())
+			}
+			// Remove rather than open, so a symlink is replaced, not followed.
+			if err := os.Remove(e.dst); err != nil {
+				return n, err
+			}
 		}
-		rc, err := zf.Open()
+		rc, err := e.zf.Open()
 		if err != nil {
 			return n, err
 		}
-		f, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, mode)
+		f, err := os.OpenFile(e.dst, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
 		if err != nil {
 			rc.Close()
+			if errors.Is(err, os.ErrExist) {
+				return n, existsErr(e.dst, false)
+			}
 			return n, err
 		}
 		_, err = io.Copy(f, rc)
@@ -891,6 +1041,20 @@ func unzip(zr *zip.Reader, dir string) (int, error) {
 		n++
 	}
 	return n, nil
+}
+
+// isGitDir reports whether a path component names a .git directory,
+// allowing for case-insensitive file systems and the trailing dots and
+// spaces Windows ignores.
+func isGitDir(part string) bool {
+	return strings.EqualFold(strings.TrimRight(part, ". "), ".git")
+}
+
+func existsErr(file string, isDir bool) error {
+	if isDir {
+		return &Error{Code: "conflict", Exit: ExitConflict, Message: file + " already exists and is a directory"}
+	}
+	return &Error{Code: "conflict", Exit: ExitConflict, Message: file + " already exists", Hint: "use --clobber to overwrite it"}
 }
 
 func newArtifactDeleteCmd(a *app) *cobra.Command {

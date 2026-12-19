@@ -1,10 +1,14 @@
 package server
 
 import (
+	"context"
+	"errors"
 	"strings"
 	"testing"
 
 	"git.taile67276.ts.net/BloxBlast/tgp/internal/api/apigen"
+	"git.taile67276.ts.net/BloxBlast/tgp/internal/githook"
+	"git.taile67276.ts.net/BloxBlast/tgp/internal/model"
 )
 
 // prEnv: a repo "game" (README on main), an admin, maintainer "mia" and
@@ -490,5 +494,130 @@ func TestPushWithoutBaseURL(t *testing.T) {
 	out := p.commit("nohint", "n.txt", "n\n", "n")
 	if strings.Contains(out, "HTTP 500") || strings.Contains(out, "open a pull request") {
 		t.Fatalf("push output:\n%s", out)
+	}
+}
+
+// Retargeting a pull request onto a protected branch dismisses approvals
+// given for the old base: the new base's diff may include unreviewed work.
+func TestBaseChangeDismissesApprovals(t *testing.T) {
+	p := newPREnv(t)
+	p.g.must(p.dir, "checkout", "-q", "-b", "dev")
+	p.g.must(p.dir, "push", "-q", "origin", "dev")
+	p.commit("feat", "f.txt", "x\n", "feature")
+	p.mia.mustDo("POST", "/repos/game/pulls", map[string]any{"title": "Feature", "head": "feat", "base": "dev"}, 201)
+	p.admin.mustDo("POST", "/repos/game/protections", map[string]any{"pattern": "main"}, 201)
+	p.tom.mustDo("POST", "/repos/game/pulls/1/reviews", map[string]any{"state": "approve"}, 201)
+	if pr := p.pull(p.mia, 1); pr.Reviewers[0].State != "approved" {
+		t.Fatalf("before retarget: %+v", pr.Reviewers)
+	}
+	p.mia.mustDo("PATCH", "/repos/game/pulls/1", map[string]any{"base": "main"}, 200)
+	pr := p.pull(p.mia, 1)
+	if len(pr.Reviewers) != 1 || pr.Reviewers[0].State != "dismissed" {
+		t.Fatalf("approval survived retarget onto protected main: %+v", pr.Reviewers)
+	}
+	if blockerCodes(pr) != "approvals" {
+		t.Fatalf("blockers after retarget: %s", blockerCodes(pr))
+	}
+}
+
+func TestDismissReview(t *testing.T) {
+	p := newPREnv(t)
+	p.commit("feat", "f.txt", "x\n", "feature")
+	p.mia.mustDo("POST", "/repos/game/pulls", map[string]any{"title": "Feature", "head": "feat", "base": "main"}, 201)
+	var rev apigen.Review
+	p.tom.mustDo("POST", "/repos/game/pulls/1/reviews", map[string]any{"state": "approve"}, 201).decode(t, &rev)
+	p.mia.mustDo("POST", "/repos/game/pulls/1/reviews/"+itoa(rev.Id)+"/dismiss", map[string]any{"message": "outdated"}, 200)
+	if pr := p.pull(p.mia, 1); pr.Reviewers[0].State != "dismissed" {
+		t.Fatalf("after dismissal: %+v", pr.Reviewers)
+	}
+	var items []apigen.TimelineItem
+	p.mia.mustDo("GET", "/repos/game/pulls/1/timeline", nil, 200).decode(t, &items)
+	found := false
+	for _, it := range items {
+		if it.Event != nil && string(it.Event.Type) == "review_dismissed" {
+			found = true
+			if it.Event.Data["reviewer"] != "tom" {
+				t.Fatalf("dismissal event: %+v", it.Event)
+			}
+		}
+	}
+	if !found {
+		t.Fatal("no review_dismissed event in the timeline")
+	}
+}
+
+// Removing assignees and changing requested reviewers record events with
+// user names looked up inside the update's transaction. Through the pool
+// these lookups hung forever on SQLite (single connection).
+func TestUnassignAndReviewerChangesDontHang(t *testing.T) {
+	p := newPREnv(t)
+	p.commit("feat", "f.txt", "x\n", "feature")
+	p.mia.mustDo("POST", "/repos/game/pulls", map[string]any{"title": "Feature", "head": "feat", "base": "main", "assignees": []string{"mia"}}, 201)
+	p.mia.mustDo("PATCH", "/repos/game/pulls/1", map[string]any{"reviewers": []string{"tom"}}, 200)
+	p.mia.mustDo("PATCH", "/repos/game/pulls/1", map[string]any{"reviewers": []string{}}, 200)
+	p.mia.mustDo("PATCH", "/repos/game/pulls/1", map[string]any{"remove_assignees": []string{"mia"}}, 200)
+
+	p.tom.mustDo("POST", "/repos/game/issues", map[string]any{"title": "Bug", "assignees": []string{"mia"}}, 201)
+	p.mia.mustDo("PATCH", "/repos/game/issues/2", map[string]any{"remove_assignees": []string{"mia"}}, 200)
+
+	var items []apigen.TimelineItem
+	p.mia.mustDo("GET", "/repos/game/pulls/1/timeline", nil, 200).decode(t, &items)
+	seen := map[string]string{}
+	for _, it := range items {
+		if it.Event == nil {
+			continue
+		}
+		for _, k := range []string{"reviewer", "assignee"} {
+			if v, ok := it.Event.Data[k].(string); ok {
+				seen[string(it.Event.Type)] = v
+			}
+		}
+	}
+	if seen["review_requested"] != "tom" || seen["review_request_removed"] != "tom" || seen["unassigned"] != "mia" {
+		t.Fatalf("events: %v", seen)
+	}
+}
+
+// Hooks for successive pushes can finish out of order; the older push's
+// sync must not rewind the pull request's head.
+func TestStalePushSyncKeepsNewerHead(t *testing.T) {
+	p := newPREnv(t)
+	p.commit("feat", "f.txt", "1\n", "one")
+	p.mia.mustDo("POST", "/repos/game/pulls", map[string]any{"title": "Feature", "head": "feat", "base": "main"}, 201)
+	base := strings.TrimSpace(p.g.must(p.dir, "rev-parse", "HEAD"))
+	p.commit("feat", "f.txt", "2\n", "two")
+	x := strings.TrimSpace(p.g.must(p.dir, "rev-parse", "HEAD"))
+	p.commit("feat", "f.txt", "3\n", "three")
+	y := strings.TrimSpace(p.g.must(p.dir, "rev-parse", "HEAD"))
+	if got := p.pull(p.mia, 1).Head.Sha; got != y {
+		t.Fatalf("head %s, want %s", got, y)
+	}
+
+	repo := new(model.Repo)
+	if err := p.db.NewSelect().Model(repo).Where("name = ?", "game").Scan(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	stale := []githook.Update{{Ref: "refs/heads/feat", Old: base, New: x}}
+	if err := p.srv.syncPulls(context.Background(), repo, nil, stale); err != nil {
+		t.Fatal(err)
+	}
+	if got := p.pull(p.mia, 1).Head.Sha; got != y {
+		t.Fatalf("stale sync moved head to %s, want %s", got, y)
+	}
+
+	// setHead itself refuses to move a head that changed since it was read.
+	pr := new(model.PullRequest)
+	if err := p.db.NewSelect().Model(pr).Limit(1).Scan(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	pr.HeadSHA = x
+	if err := p.srv.setHead(context.Background(), p.srv.repos.Open(repo), pr, 1, nil, base, evPushed); !errors.Is(err, errHeadMoved) {
+		t.Fatalf("setHead from a stale head: %v", err)
+	}
+	if got := p.pull(p.mia, 1).Head.Sha; got != y {
+		t.Fatalf("head %s, want %s", got, y)
+	}
+	if got, err := p.srv.repos.Open(repo).RefCommit(context.Background(), pullRef(1)); err != nil || got != y {
+		t.Fatalf("pull ref %s (%v), want %s", got, err, y)
 	}
 }

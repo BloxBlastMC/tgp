@@ -78,3 +78,32 @@ func TestValidImage(t *testing.T) {
 		}
 	}
 }
+
+// A secret in a very long line must stay masked where the line is split
+// into 64 KiB pieces, including across separate writes.
+func TestMaskAcrossLongLineSplit(t *testing.T) {
+	m := &masker{}
+	m.add("s3cr3t-value-123")
+	ls := &logStream{mask: m, first: 1}
+	w := &lineWriter{step: 1, out: ls}
+	pad := strings.Repeat("x", 64<<10-5)
+	// The secret straddles the 64 KiB mark and is split across writes.
+	_, _ = w.Write([]byte(pad + "s3cr3t-"))
+	_, _ = w.Write([]byte("value-123 tail"))
+	_, _ = w.Write([]byte(strings.Repeat("y", 64<<10) + "\n"))
+	w.Flush()
+	var all strings.Builder
+	for _, l := range ls.pending {
+		all.WriteString(l.Text)
+	}
+	got := all.String()
+	if strings.Contains(got, "s3cr3t") || strings.Contains(got, "value-123") {
+		t.Fatal("secret leaked across a long-line split")
+	}
+	if !strings.Contains(got, "*** tail") {
+		t.Fatalf("secret not masked in place: ...%s", got[len(pad)-10:len(pad)+20])
+	}
+	if len(ls.pending) < 2 {
+		t.Fatalf("long line wasn't split: %d lines", len(ls.pending))
+	}
+}

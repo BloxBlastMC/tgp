@@ -3,9 +3,11 @@ package cli
 import (
 	"encoding/json"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -514,4 +516,78 @@ func TestSchemaCommand(t *testing.T) {
 		t.Fatalf("help: %q", r.stdout)
 	}
 	e.jsonOK(nil, "version")
+}
+
+// TGP_TOKEN goes only to TGP_HOST, or without it to the default login: never
+// to a host named by -R, a URL, a git remote or another stored login.
+func TestEnvTokenOnlyForItsHost(t *testing.T) {
+	e := newCLIEnv(t)
+	e.login("admin", testserver.AdminPassword)
+	_, srvKey, _ := normalizeHostURL(e.srv.URL)
+	var mu sync.Mutex
+	var auths []string
+	other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		auths = append(auths, r.Header.Get("Authorization"))
+		mu.Unlock()
+		w.WriteHeader(http.StatusUnauthorized)
+	}))
+	defer other.Close()
+	_, otherKey, _ := normalizeHostURL(other.URL)
+	envTok := e.admin.Token("read")
+	t.Setenv("TGP_TOKEN", envTok)
+
+	// An unknown host from -R gets no token at all.
+	e.fail(ExitAuth, CodeNotLoggedIn, "issue", "list", "-R", other.URL+"/game", "--json")
+	e.fail(ExitAuth, CodeNotLoggedIn, "issue", "list", "-R", otherKey+"/game", "--json")
+	e.fail(ExitAuth, CodeNotLoggedIn, "repo", "list", "--host", other.URL, "--json")
+
+	// The default login's server uses TGP_TOKEN.
+	r := e.ok("protocol=http\nhost="+srvKey+"\n\n", "auth", "git-credential", "get")
+	if !strings.Contains(r.stdout, "password="+envTok+"\n") {
+		t.Fatalf("default host credential: %q", r.stdout)
+	}
+
+	// Another stored login keeps its own token, for git, auth status and -R.
+	cfg, err := loadConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cfg.storeLogin(otherKey, &HostConfig{URL: other.URL, User: "bob"}, "stored-other", true); err != nil {
+		t.Fatal(err)
+	}
+	r = e.ok("protocol=http\nhost="+otherKey+"\n\n", "auth", "git-credential", "get")
+	if !strings.Contains(r.stdout, "password=stored-other\n") {
+		t.Fatalf("other host credential: %q", r.stdout)
+	}
+	r = e.run("", "auth", "status", "--json")
+	var sts []authStatus
+	_ = json.Unmarshal([]byte(r.stdout), &sts)
+	if r.code != ExitAuth || len(sts) != 2 {
+		t.Fatalf("auth status: %d %s %s", r.code, r.stdout, r.stderr)
+	}
+	for _, st := range sts {
+		if want := map[bool]string{true: "env", false: "file"}[st.Host == srvKey]; st.TokenSource != want {
+			t.Fatalf("auth status %s: token from %s, want %s", st.Host, st.TokenSource, want)
+		}
+	}
+	e.fail(ExitAuth, "", "issue", "list", "-R", otherKey+"/game", "--json")
+
+	// With TGP_HOST, only that server gets the token, even over the default login.
+	t.Setenv("TGP_HOST", other.URL)
+	r = e.ok("protocol=http\nhost="+srvKey+"\n\n", "auth", "git-credential", "get")
+	if strings.Contains(r.stdout, envTok) {
+		t.Fatalf("TGP_TOKEN sent to a host other than TGP_HOST: %q", r.stdout)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(auths) == 0 {
+		t.Fatal("the other server got no requests")
+	}
+	for _, a := range auths {
+		if strings.Contains(a, envTok) {
+			t.Fatalf("TGP_TOKEN sent to another server: %v", auths)
+		}
+	}
 }

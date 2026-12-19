@@ -40,11 +40,11 @@ export function Alert({
 }
 
 /** Error alert with standard page padding, for failed queries. */
-export function ErrorState({ error, className }: { error: unknown; className?: string }) {
+export function ErrorState({ error, className, action }: { error: unknown; className?: string; action?: ReactNode }) {
   const msg = error instanceof Error ? error.message : String(error)
   return (
     <div className={cx('p-4', className)}>
-      <Alert>{msg}</Alert>
+      <Alert action={action}>{msg}</Alert>
     </div>
   )
 }

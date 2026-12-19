@@ -1,10 +1,20 @@
 import { ChevronDown, ChevronRight } from 'lucide-react'
 import { createContext, memo, useContext, useEffect, useRef, useState } from 'react'
 import { api, unwrap, type Job, type LogLine } from '../../api/client'
-import { ansiColors, appendLines, buildLogItems, lineLevel, parseAnsi } from '../../lib/ci'
+import { ansiColors, appendLines, buildLogItems, lineLevel, parseAnsi, stopLogPolling } from '../../lib/ci'
 import { cx } from '../ui'
 
-export type LogState = { lines: LogLine[]; complete: boolean; truncated: boolean; error?: string; live: boolean }
+export type LogState = {
+  lines: LogLine[]
+  complete: boolean
+  truncated: boolean
+  error?: string
+  live: boolean
+  /** The job finished but the server stopped returning lines before the end: they expired or were deleted. */
+  unavailable: boolean
+}
+
+const emptyLogState: LogState = { lines: [], complete: false, truncated: false, live: false, unavailable: false }
 
 async function fetchLogs(repo: string, id: number, after: number) {
   return unwrap(api.GET('/repos/{repo}/jobs/{id}/logs', { params: { path: { repo, id }, query: { after, limit: 20000 } } }))
@@ -16,7 +26,7 @@ async function fetchLogs(repo: string, id: number, after: number) {
  * `onJob` is called when the stream reports a job change.
  */
 export function useJobLogs(repo: string, job: Job, onJob?: (j: Job) => void): LogState {
-  const [state, setState] = useState<LogState>({ lines: [], complete: false, truncated: false, live: false })
+  const [state, setState] = useState<LogState>(emptyLogState)
   const running = job.status !== 'completed'
   const onJobRef = useRef(onJob)
   onJobRef.current = onJob
@@ -24,13 +34,15 @@ export function useJobLogs(repo: string, job: Job, onJob?: (j: Job) => void): Lo
   const lastRef = useRef(0)
   useEffect(() => {
     lastRef.current = 0
-    setState({ lines: [], complete: false, truncated: false, live: false })
+    setState(emptyLogState)
   }, [repo, job.id])
 
   useEffect(() => {
     let cancelled = false
     let es: EventSource | null = null
     let timer: number | undefined
+    let stalls = 0
+    setState((s) => (s.unavailable ? { ...s, unavailable: false } : s)) // e.g. the job was re-run
     const apply = (lines: LogLine[], extra: Partial<LogState> = {}) => {
       if (cancelled) return
       if (lines.length) lastRef.current = Math.max(lastRef.current, lines[lines.length - 1]!.n)
@@ -48,8 +60,14 @@ export function useJobLogs(repo: string, job: Job, onJob?: (j: Job) => void): Lo
     }
     const poll = async () => {
       try {
+        const before = lastRef.current
         const done = await drain()
         if (done || cancelled) return
+        stalls = lastRef.current === before ? stalls + 1 : 0
+        if (stopLogPolling(running, stalls)) {
+          setState((s) => ({ ...s, unavailable: true }))
+          return
+        }
       } catch (e) {
         if (cancelled) return
         setState((s) => ({ ...s, error: e instanceof Error ? e.message : String(e) }))

@@ -374,9 +374,18 @@ type Runner struct {
 	MemoryPercent *float64   `bun:"memory_percent"`
 	Disabled      bool       `bun:"disabled"`
 	HostMode      string     `bun:"host_mode"`
+	RestrictRepos bool       `bun:"restrict_repos"` // runs only jobs of its runner_repos
 	LastSeenAt    *time.Time `bun:"last_seen_at"`
 	CreatedByID   *int64     `bun:"created_by_id"`
 	CreatedAt     time.Time  `bun:"created_at"`
+}
+
+// RunnerRepo is a repository a restricted runner may run jobs of.
+type RunnerRepo struct {
+	bun.BaseModel `bun:"table:runner_repos"`
+
+	RunnerID int64 `bun:"runner_id,pk"`
+	RepoID   int64 `bun:"repo_id,pk"`
 }
 
 type RunnerToken struct {
@@ -481,11 +490,14 @@ type JobStep struct {
 type JobLogChunk struct {
 	bun.BaseModel `bun:"table:job_log_chunks,alias:lc"`
 
-	JobID     int64     `bun:"job_id,pk"`
-	Seq       int       `bun:"seq,pk"`
-	FirstLine int64     `bun:"first_line"`
-	LineCount int       `bun:"line_count"`
-	Bytes     int64     `bun:"bytes"`
+	JobID     int64 `bun:"job_id,pk"`
+	Seq       int   `bun:"seq,pk"`
+	FirstLine int64 `bun:"first_line"`
+	LineCount int   `bun:"line_count"`
+	Bytes     int64 `bun:"bytes"`
+	// BlobKey is the chunk's storage key; empty for chunks stored before
+	// keys were recorded, whose key is derived from job and seq.
+	BlobKey   string    `bun:"blob_key"`
 	CreatedAt time.Time `bun:"created_at"`
 }
 
@@ -626,8 +638,11 @@ type WebhookDelivery struct {
 type RegistryBlob struct {
 	bun.BaseModel `bun:"table:registry_blobs,alias:rb"`
 
-	Digest    string    `bun:"digest,pk"`
-	Size      int64     `bun:"size"`
+	Digest string `bun:"digest,pk"`
+	Size   int64  `bun:"size"`
+	// Gen is the random suffix of the blob's storage key, empty for
+	// blobs stored before generations existed (see blobStorageKey).
+	Gen       string    `bun:"gen"`
 	CreatedAt time.Time `bun:"created_at"`
 }
 
@@ -703,7 +718,21 @@ type RegistryUpload struct {
 	ImageID   int64     `bun:"image_id"`
 	Size      int64     `bun:"size"`
 	Parts     int       `bun:"parts"`
+	PartIDs   string    `bun:"part_ids"` // each part's random storage-key suffix, comma separated
 	HashState []byte    `bun:"hash_state"`
 	CreatedAt time.Time `bun:"created_at"`
 	UpdatedAt time.Time `bun:"updated_at"`
+}
+
+// BlobDeletion is a stored object (or, with Prefix, every object under
+// Key + "/") to delete once DueAt has passed. Objects are deleted a grace
+// period after the rows referencing them, so a backup copying blob storage
+// after dumping the database still finds every object the dump refers to.
+type BlobDeletion struct {
+	bun.BaseModel `bun:"table:blob_deletions,alias:bd"`
+
+	ID     int64     `bun:"id,pk,autoincrement"`
+	Key    string    `bun:"key"`
+	Prefix bool      `bun:"prefix"`
+	DueAt  time.Time `bun:"due_at"`
 }

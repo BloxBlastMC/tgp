@@ -173,7 +173,9 @@ func (s *Server) claim(ctx context.Context, id int64) (bool, error) {
 
 // dispatchDue starts due deliveries: in order, one at a time per
 // webhook, so receivers see a webhook's events in the order they happened.
-// It returns how many it started.
+// Only each webhook's oldest pending delivery may go, and only once it's
+// due: later ones wait while it's in flight or waiting for a retry. It
+// returns how many it started.
 func (s *Server) dispatchDue(ctx context.Context) (int, error) {
 	s.hookSender()
 	var due []*model.WebhookDelivery
@@ -181,6 +183,8 @@ func (s *Server) dispatchDue(ctx context.Context) (int, error) {
 	if err := s.db.NewSelect().Model(&due).Column("id", "webhook_id").
 		Where("status = ? AND next_attempt_at <= ?", model.DeliveryPending, now).
 		Where("claimed_until IS NULL OR claimed_until < ?", now).
+		Where("NOT EXISTS (SELECT 1 FROM webhook_deliveries e WHERE e.webhook_id = wd.webhook_id AND e.status = ? AND e.id < wd.id)",
+			model.DeliveryPending).
 		OrderExpr("id").Limit(500).Scan(ctx); err != nil {
 		return 0, err
 	}

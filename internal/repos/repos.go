@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/uptrace/bun"
@@ -50,6 +51,15 @@ type Store struct {
 	DB   bun.IDB
 	Git  *git.Git
 	Root string
+	// BeforeDelete, if set, runs in the transaction that deletes a
+	// repository's row, before the delete (and its cascades) take any row
+	// locks. The server takes the repository's CI lock there.
+	BeforeDelete func(ctx context.Context, tx bun.Tx, repoID int64) error
+
+	// mu serialises create, rename and delete, which each change a
+	// database record and a directory, so they can't interleave (a create
+	// claiming the directory a rename is moving into, say).
+	mu sync.Mutex
 }
 
 // Path returns the on-disk path of a repository.
@@ -97,6 +107,8 @@ func (s *Store) Create(ctx context.Context, p CreateParams) (*model.Repo, error)
 	if len(desc) > 500 {
 		return nil, apierr.Validation("description is too long (max 500)")
 	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	now := time.Now().UTC()
 	r := &model.Repo{
 		Name:          p.Name,
@@ -120,13 +132,27 @@ func (s *Store) Create(ctx context.Context, p CreateParams) (*model.Repo, error)
 		return nil, err
 	}
 	path := s.Path(r)
-	cleanup := func() {
+	dropRecord := func() {
 		_, _ = s.DB.NewDelete().Model(r).WherePK().Exec(context.WithoutCancel(ctx))
-		_ = os.RemoveAll(path)
 	}
-	if _, err := os.Stat(path); err == nil {
-		cleanup()
-		return nil, apierr.Conflict("storage for %q already exists on disk; remove %s or pick another name", p.Name, path)
+	// Claim the directory atomically. A directory that is already there
+	// (left behind by a failed delete, a restore, or an operator) is never
+	// touched: it may hold the only copy of someone's data.
+	if err := os.MkdirAll(filepath.Dir(path), 0o750); err != nil {
+		dropRecord()
+		return nil, err
+	}
+	if err := os.Mkdir(path, 0o750); err != nil {
+		dropRecord()
+		if errors.Is(err, os.ErrExist) {
+			return nil, apierr.Conflict("storage for %q already exists on disk; remove %s or pick another name", p.Name, path)
+		}
+		return nil, fmt.Errorf("create repository directory: %w", err)
+	}
+	// From here on the directory is ours to remove if creation fails.
+	cleanup := func() {
+		dropRecord()
+		_ = os.RemoveAll(path)
 	}
 	if err := s.Git.InitBare(ctx, path, branch); err != nil {
 		cleanup()
@@ -187,9 +213,18 @@ func (s *Store) Rename(ctx context.Context, r *model.Repo, newName string) error
 	if err := ValidateName(newName); err != nil {
 		return err
 	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	if strings.EqualFold(newName, r.Name) {
+		res, err := s.DB.NewUpdate().Model((*model.Repo)(nil)).Set("name = ?", newName).
+			Where("id = ? AND lower_name = ?", r.ID, strings.ToLower(r.Name)).Exec(ctx)
+		if err := changedUnderneath(res, err); err != nil {
+			return err
+		}
 		r.Name = newName
-		_, err := s.DB.NewUpdate().Model(r).Column("name").WherePK().Exec(ctx)
+		return nil
+	}
+	if err := s.stillNamed(ctx, r); err != nil {
 		return err
 	}
 	exists, err := s.DB.NewSelect().Model((*model.Repo)(nil)).Where("lower_name = ?", strings.ToLower(newName)).Exists(ctx)
@@ -207,7 +242,9 @@ func (s *Store) Rename(ctx context.Context, r *model.Repo, newName string) error
 		return fmt.Errorf("move repository storage: %w", err)
 	}
 	r.UpdatedAt = time.Now().UTC()
-	if _, err := s.DB.NewUpdate().Model(r).Column("name", "lower_name", "updated_at").WherePK().Exec(ctx); err != nil {
+	res, err := s.DB.NewUpdate().Model(r).Column("name", "lower_name", "updated_at").
+		Where("id = ? AND lower_name = ?", r.ID, strings.ToLower(oldName)).Exec(ctx)
+	if err := changedUnderneath(res, err); err != nil {
 		_ = git.RenameDir(s.Path(r), oldPath)
 		r.Name, r.LowerName = oldName, oldLower
 		return err
@@ -217,8 +254,60 @@ func (s *Store) Rename(ctx context.Context, r *model.Repo, newName string) error
 
 // Delete removes the record (grants cascade) and the storage.
 func (s *Store) Delete(ctx context.Context, r *model.Repo) error {
-	if _, err := s.DB.NewDelete().Model(r).WherePK().Exec(ctx); err != nil {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	// Only if the row still has the name r was loaded with: storage is
+	// found by name, and if the repository was renamed meanwhile another
+	// one may live at the old name now.
+	err := s.DB.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+		if s.BeforeDelete != nil {
+			if err := s.BeforeDelete(ctx, tx, r.ID); err != nil {
+				return err
+			}
+		}
+		res, err := tx.NewDelete().Model((*model.Repo)(nil)).
+			Where("id = ? AND lower_name = ?", r.ID, strings.ToLower(r.Name)).Exec(ctx)
+		return changedUnderneath(res, err)
+	})
+	if err != nil {
 		return err
 	}
 	return os.RemoveAll(s.Path(r))
+}
+
+// stillNamed checks that r's row still has the name r was loaded with.
+func (s *Store) stillNamed(ctx context.Context, r *model.Repo) error {
+	var name string
+	err := s.DB.NewSelect().Model((*model.Repo)(nil)).Column("name").Where("id = ?", r.ID).Scan(ctx, &name)
+	if errors.Is(err, sql.ErrNoRows) {
+		return apierr.NotFound("repository %q no longer exists", r.Name)
+	}
+	if err != nil {
+		return err
+	}
+	if !strings.EqualFold(name, r.Name) {
+		return errRenamed(r.Name)
+	}
+	return nil
+}
+
+// changedUnderneath turns a conditional update of a repository row that
+// matched nothing into a conflict.
+func changedUnderneath(res sql.Result, err error) error {
+	if err != nil {
+		return err
+	}
+	if n, err := res.RowsAffected(); err != nil {
+		return err
+	} else if n == 0 {
+		return errRenamed("")
+	}
+	return nil
+}
+
+func errRenamed(name string) error {
+	if name == "" {
+		return apierr.Conflict("the repository was renamed or deleted meanwhile; reload and try again")
+	}
+	return apierr.Conflict("repository %q was renamed or deleted meanwhile; reload and try again", name)
 }
